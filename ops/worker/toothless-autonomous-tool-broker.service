@@ -1,0 +1,32 @@
+[Unit]
+Description=Toothless restricted autonomous tool broker
+Requires=toothless-autonomous-tool-broker.socket
+After=toothless-autonomous-tool-broker.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/toothless/autonomous-tool-broker
+User=root
+Group=root
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+TasksMax=16
+MemoryMax=128M
+CPUQuota=50%
+LimitNOFILE=128
+UMask=0077
+StandardOutput=journal
+StandardError=journal

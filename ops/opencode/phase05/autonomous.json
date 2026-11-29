@@ -1,0 +1,67 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/glm-5.3",
+  "providers": {
+    "opencode-go": {
+      "models": {
+        "glm-5.3": {
+          "variants": [
+            {
+              "id": "toothless-autonomous-v1",
+              "name": "Toothless restricted workspace tools",
+              "settings": {"reasoningEffort": "low"}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "update": "disable",
+  "permissions": [
+    {"action": "*", "resource": "*", "effect": "deny"},
+    {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+    {"action": "mcp.use", "resource": "toothless_autonomous_tools", "effect": "allow"},
+    {"action": "toothless_autonomous_tools_list_files", "resource": "*", "effect": "allow"},
+    {"action": "toothless_autonomous_tools_read_file", "resource": "*", "effect": "allow"},
+    {"action": "toothless_autonomous_tools_write_file", "resource": "*", "effect": "allow"},
+    {"action": "toothless_autonomous_tools_edit_file", "resource": "*", "effect": "allow"},
+    {"action": "toothless_autonomous_tools_run_command", "resource": "*", "effect": "allow"}
+  ],
+  "policies": [
+    {"action": "provider.use", "resource": "*", "effect": "deny"},
+    {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+    {"action": "mcp.use", "resource": "*", "effect": "deny"},
+    {"action": "plugin.use", "resource": "*", "effect": "deny"},
+    {"action": "skill.use", "resource": "*", "effect": "deny"},
+    {"action": "mcp.use", "resource": "toothless_autonomous_tools", "effect": "allow"}
+  ],
+  "plugin": [],
+  "mcp": {
+    "servers": {
+      "toothless_autonomous_tools": {
+        "type": "local",
+        "command": ["/usr/bin/python3", "/usr/local/libexec/toothless/autonomous-tool-mcp"],
+        "cwd": "/home/toothless-agent/workspace",
+        "disabled": false,
+        "codemode": false,
+        "timeout": {"startup": 10000, "catalog": 10000, "execution": 130000}
+      }
+    }
+  },
+  "agents": {
+    "toothless-autonomous": {
+      "description": "Workspace coding agent; all operations use the isolated tool broker",
+      "mode": "primary",
+      "model": "opencode-go/glm-5.3",
+      "steps": 12,
+      "permissions": [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "toothless_autonomous_tools_list_files", "resource": "*", "effect": "allow"},
+        {"action": "toothless_autonomous_tools_read_file", "resource": "*", "effect": "allow"},
+        {"action": "toothless_autonomous_tools_write_file", "resource": "*", "effect": "allow"},
+        {"action": "toothless_autonomous_tools_edit_file", "resource": "*", "effect": "allow"},
+        {"action": "toothless_autonomous_tools_run_command", "resource": "*", "effect": "allow"}
+      ]
+    }
+  }
+}

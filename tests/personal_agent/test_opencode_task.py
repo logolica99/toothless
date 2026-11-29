@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,9 @@ import pytest
 
 from nanobot.personal_agent.opencode_task import (
     MODEL,
+    AgentExecutionRequest,
     OpenCodeTaskRunner,
+    _serialize_diagnostics,
     _task_prompt,
     parse_task_result,
 )
@@ -96,6 +99,25 @@ class RunningOnceThenCompleteBackend(RunningThenCompleteBackend):
         return await super(RunningThenCompleteBackend, self).execute(self.request)
 
 
+class SimulatedRuntimeBackend(ResultBackend):
+    """Accept a scripted task duration without sleeping or launching a process."""
+
+    def __init__(self, result: dict[str, object], runtime_seconds: float) -> None:
+        super().__init__(result)
+        self.runtime_seconds = runtime_seconds
+
+    async def execute(self, request: ExecuteRequest) -> ExecutionSnapshot:
+        if self.runtime_seconds > request.timeout_seconds:
+            self.request = request
+            now = datetime.now(UTC)
+            return ExecutionSnapshot(
+                execution_id=request.execution_id or "missing", status=ExecutionStatus.TIMED_OUT,
+                exit_code=None, stdout=b"", stderr=b"", stdout_truncated=False, stderr_truncated=False,
+                started_at=now, finished_at=now,
+            )
+        return await super().execute(request)
+
+
 @pytest.mark.asyncio
 async def test_task_request_is_encoded_as_data_and_uses_fixed_worker_command(tmp_path: Path) -> None:
     task, _ = TaskStore(tmp_path / "tasks.sqlite3").create_from_update(
@@ -122,6 +144,152 @@ async def test_task_request_is_encoded_as_data_and_uses_fixed_worker_command(tmp
     assert "Do not use tools" not in payload["prompt"]
 
 
+@pytest.mark.asyncio
+async def test_conversation_execution_uses_fixed_workspace_and_session_fields() -> None:
+    conversation_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    request = AgentExecutionRequest(
+        conversation_id=conversation_id, run_id=run_id,
+        workspace_reference="opencode-task-workspace",
+        objective="Create a small CSV in the workspace.", session_id="ses_safe_123",
+        profile="workspace", timeout_seconds=45, max_steps=12, cancellation_id=run_id,
+    )
+    backend = ResultBackend({"model": MODEL, "status": "succeeded", "text": "CSV verified."})
+    result = await OpenCodeTaskRunner(lambda: nullcontext(WorkerInterface(backend))).execute_conversation(
+        request, "opencode-" + run_id.hex,
+    )
+    assert result.status is TaskStatus.SUCCEEDED
+    assert backend.request is not None and backend.request.timeout_seconds == 45
+    encoded = backend.request.command.rsplit(" ", 1)[1].strip("'")
+    payload = json.loads(base64.b64decode(encoded))
+    assert payload["profile"] == "worker"
+    assert payload["conversation_execution"] == {
+        "conversation_id": str(conversation_id), "run_id": str(run_id),
+        "workspace_reference": "opencode-task-workspace", "profile": "workspace",
+        "timeout_seconds": 45, "max_steps": 12, "cancellation_id": str(run_id),
+            "idle_timeout_seconds": 300, "stall_grace_seconds": 90, "poll_seconds": 1,
+        "session_id": "ses_safe_123",
+    }
+
+
+@pytest.mark.asyncio
+async def test_vm_autonomous_conversation_accepts_two_hour_runtime_without_changing_manual_budget() -> None:
+    conversation_id, run_id = uuid.uuid4(), uuid.uuid4()
+    request = AgentExecutionRequest(
+        conversation_id=conversation_id, run_id=run_id,
+        workspace_reference="opencode-task-workspace", objective="Prepare a local report.",
+        session_id=None, profile="vm-autonomous", timeout_seconds=7200, max_steps=1000,
+        idle_timeout_seconds=300, stall_grace_seconds=90, poll_seconds=7,
+        cancellation_id=uuid.uuid5(run_id, "cancellation"),
+    )
+    backend = ResultBackend({"model": MODEL, "status": "succeeded", "text": "Report saved."})
+    result = await OpenCodeTaskRunner(lambda: nullcontext(WorkerInterface(backend))).execute_conversation(
+        request, "opencode-" + run_id.hex,
+    )
+    assert result.status is TaskStatus.SUCCEEDED
+    assert backend.request is not None and backend.request.timeout_seconds == 7200
+    payload = json.loads(base64.b64decode(backend.request.command.rsplit(" ", 1)[1].strip("'")))
+    assert payload["profile"] == "vm-autonomous"
+    assert payload["timeout_seconds"] == 7200
+    assert payload["conversation_execution"]["max_steps"] == 1000
+    assert payload["conversation_execution"]["poll_seconds"] == 7
+
+
+@pytest.mark.asyncio
+async def test_vm_autonomous_execution_survives_simulated_runtime_beyond_old_120_second_limit() -> None:
+    conversation_id, run_id = uuid.uuid4(), uuid.uuid4()
+    request = AgentExecutionRequest(
+        conversation_id=conversation_id, run_id=run_id,
+        workspace_reference="opencode-task-workspace", objective="Prepare a local report.",
+        session_id=None, profile="vm-autonomous", timeout_seconds=7200, max_steps=1000,
+        idle_timeout_seconds=300, stall_grace_seconds=90, poll_seconds=7,
+        cancellation_id=uuid.uuid5(run_id, "cancellation"),
+    )
+    backend = SimulatedRuntimeBackend(
+        {"model": MODEL, "status": "succeeded", "text": "Report saved."}, runtime_seconds=121,
+    )
+    result = await OpenCodeTaskRunner(lambda: nullcontext(WorkerInterface(backend))).execute_conversation(
+        request, "opencode-" + run_id.hex,
+    )
+    assert result.status is TaskStatus.SUCCEEDED
+    assert backend.request is not None and backend.request.timeout_seconds == 7200
+
+
+@pytest.mark.asyncio
+async def test_conversation_runner_forwards_only_allowlisted_incremental_events() -> None:
+    conversation_id, run_id = uuid.uuid4(), uuid.uuid4()
+    request = AgentExecutionRequest(
+        conversation_id=conversation_id, run_id=run_id,
+        workspace_reference="opencode-task-workspace", objective="Create a small CSV.",
+        session_id=None, profile="workspace", timeout_seconds=45, max_steps=12, cancellation_id=run_id,
+    )
+    stream = json.dumps({"toothless_event": {
+        "type": "opencode_started", "guest_emitted_at_ms": 1_795_485_200_122,
+    }}) + "\n" + json.dumps({"toothless_event": {
+        "type": "activity", "status": "waiting_for_subprocess", "elapsed_seconds": 151,
+        "last_activity_age_seconds": 149, "private_reasoning": "must not leak",
+    }}) + "\n" + json.dumps({"toothless_event": {
+        "type": "tool", "tool_name": "write", "status": "completed", "arguments": "must not leak",
+        "guest_emitted_at_ms": 1_795_485_200_123,
+    }}) + "\n" + json.dumps({"toothless_event": {
+        "type": "assistant_delta", "text": "api_key=private-value and postgres://owner:password@db.example/postgres",
+    }})
+    final = json.dumps({"model": MODEL, "status": "succeeded", "text": "Created.", "session_id": "ses_after_run"})
+    backend = ResultBackend({})
+    raw_output = (stream + "\n" + final + "\n").encode()
+
+    async def execute_with_stream(worker_request: ExecuteRequest) -> ExecutionSnapshot:
+        backend.request = worker_request
+        now = datetime.now(UTC)
+        return ExecutionSnapshot(
+            execution_id=worker_request.execution_id or "missing", status=ExecutionStatus.SUCCEEDED,
+            exit_code=0, stdout=raw_output, stderr=b"", stdout_truncated=False,
+            stderr_truncated=False, started_at=now, finished_at=now,
+        )
+
+    backend.execute = execute_with_stream
+    observed: list[dict[str, object]] = []
+
+    async def on_event(event: dict[str, object]) -> None:
+        observed.append(event)
+
+    result = await OpenCodeTaskRunner(
+        lambda: nullcontext(WorkerInterface(backend)), event_callback=on_event,
+    ).execute_conversation(request, "opencode-" + run_id.hex)
+    assert result.status is TaskStatus.SUCCEEDED and result.session_id == "ses_after_run"
+    assert observed[0] == {
+        "type": "opencode_started", "guest_emitted_at_ms": 1_795_485_200_122,
+        "host_received_at_ms": observed[0]["host_received_at_ms"],
+    }
+    assert observed[1] == {
+        "type": "activity", "status": "waiting_for_subprocess", "elapsed_seconds": 151,
+        "last_activity_age_seconds": 149, "host_received_at_ms": observed[1]["host_received_at_ms"],
+    }
+    assert "private_reasoning" not in observed[1]
+    assert observed[2] == {
+        "type": "tool", "tool_name": "write", "status": "completed",
+        "guest_emitted_at_ms": 1_795_485_200_123,
+        "host_received_at_ms": observed[2]["host_received_at_ms"],
+    }
+    assert isinstance(observed[0]["host_received_at_ms"], int)
+    assert isinstance(observed[1]["host_received_at_ms"], int)
+    assert isinstance(observed[2]["host_received_at_ms"], int)
+    assert "arguments" not in observed[2]
+    assert observed[3]["type"] == "assistant_delta"
+    assert observed[3]["text"] == "api_key=[redacted] and postgres://owner:[redacted]@db.example/postgres"
+    assert isinstance(observed[3]["host_received_at_ms"], int)
+
+
+def test_conversation_execution_rejects_shell_injection_in_session_id() -> None:
+    with pytest.raises(ValueError, match="session ID is invalid"):
+        AgentExecutionRequest(
+            conversation_id=uuid.uuid4(), run_id=uuid.uuid4(),
+            workspace_reference="opencode-task-workspace", objective="Run a safe task",
+            session_id="x;touch /tmp/pwned", profile="workspace", timeout_seconds=30,
+            max_steps=12, cancellation_id=uuid.uuid4(),
+        )
+
+
 def test_parse_task_result_keeps_sanitized_retry_diagnostics() -> None:
     diagnostics = {
         "event_count": 2, "retry_count": 1, "event_types": ["step_start", "session.status"],
@@ -139,6 +307,55 @@ def test_parse_task_result_keeps_sanitized_retry_diagnostics() -> None:
     assert result.diagnostics is not None
     assert json.loads(result.diagnostics)["retry_count"] == 1
     assert "private_payload" not in result.diagnostics
+
+
+def test_parse_task_result_skips_persisted_stream_envelopes_and_keeps_session_id() -> None:
+    execution_id = "opencode-" + "a" * 32
+    streamed = json.dumps({"toothless_event": {"type": "assistant_delta", "text": "Working"}}).encode()
+    final = json.dumps({"status": "succeeded", "model": MODEL, "text": "Done", "session_id": "session_123"}).encode()
+    result = parse_task_result(execution_id, streamed + b"\n" + final + b"\n")
+    assert result.status is TaskStatus.SUCCEEDED
+    assert result.result == "Done"
+    assert result.session_id == "session_123"
+
+
+def test_confirmed_stall_preserves_partial_assistant_output_without_claiming_success() -> None:
+    execution_id = "opencode-" + "c" * 32
+    streamed = json.dumps({"toothless_event": {"type": "assistant_delta", "text": "Partial analysis."}})
+    final = json.dumps({
+        "status": "incomplete", "failure_category": "confirmed_stall",
+        "error": "OpenCode stalled.", "model": MODEL,
+    })
+    result = parse_task_result(execution_id, f"{streamed}\n{final}\n".encode())
+    assert result.status is TaskStatus.INCOMPLETE
+    assert result.result == "Partial analysis."
+    assert result.error is not None and "stalled:" in result.error
+    assert result.diagnostics is not None
+    diagnostics = json.loads(result.diagnostics)
+    assert diagnostics["failure_category"] == "confirmed_stall"
+
+
+def test_vm_autonomous_step_limit_is_preserved_in_sanitized_diagnostics() -> None:
+    diagnostics = json.loads(_serialize_diagnostics({"step_start_count": 999, "step_limit": 1000}) or "{}")
+    assert diagnostics == {"step_start_count": 999, "step_limit": 1000}
+
+
+def test_unknown_execution_recovers_partial_deltas_as_incomplete_not_success() -> None:
+    execution_id = "opencode-" + "b" * 32
+    first = json.dumps({"toothless_event": {"type": "assistant_delta", "text": "Started checking."}}).encode()
+    second = json.dumps({"toothless_event": {"type": "assistant_delta", "text": " Still working."}}).encode()
+    output = parse_task_result(execution_id, first + b"\n" + second, ExecutionStatus.UNKNOWN, None)
+    assert output.status is TaskStatus.INCOMPLETE
+    assert output.result == "Started checking. Still working."
+    assert "final result" in (output.error or "")
+
+
+def test_unknown_execution_accepts_only_a_valid_persisted_terminal_envelope() -> None:
+    execution_id = "opencode-" + "c" * 32
+    final = json.dumps({"status": "succeeded", "model": MODEL, "text": "Verified result."}).encode()
+    output = parse_task_result(execution_id, final, ExecutionStatus.UNKNOWN, None)
+    assert output.status is TaskStatus.SUCCEEDED
+    assert output.result == "Verified result."
 
 
 def test_browser_failure_final_response_is_incomplete_and_diagnostics_are_persisted(tmp_path: Path) -> None:

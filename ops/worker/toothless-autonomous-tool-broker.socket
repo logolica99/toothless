@@ -1,0 +1,14 @@
+[Unit]
+Description=Toothless restricted autonomous tool broker socket
+
+[Socket]
+ListenStream=/run/toothless-autonomous-tool/broker.sock
+SocketUser=root
+SocketGroup=toothless-agent
+SocketMode=0660
+DirectoryMode=0750
+Accept=no
+Service=toothless-autonomous-tool-broker.service
+
+[Install]
+WantedBy=sockets.target

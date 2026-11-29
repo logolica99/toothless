@@ -1,0 +1,42 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/glm-5.3-flash",
+  "providers": {
+    "opencode-go": {
+      "models": {
+        "glm-5.3-flash": {
+          "compatibility": {"maxTokensField": "max_completion_tokens"},
+          "variants": [
+            {
+              "id": "toothless-title-256",
+              "name": "Toothless title (256 tokens)",
+              "settings": {"reasoningEffort": "low"},
+              "body": {"max_completion_tokens": 256}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "update": "disable",
+  "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+  "policies": [
+    {"action": "provider.use", "resource": "*", "effect": "deny"},
+    {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+    {"action": "mcp.use", "resource": "*", "effect": "deny"},
+    {"action": "plugin.use", "resource": "*", "effect": "deny"},
+    {"action": "skill.use", "resource": "*", "effect": "deny"},
+    {"action": "tool.use", "resource": "*", "effect": "deny"}
+  ],
+  "plugin": [],
+  "mcp": {},
+  "agents": {
+    "toothless-title": {
+      "description": "Generate a short conversation title without tools or workspace access",
+      "mode": "primary",
+      "model": "opencode-go/glm-5.3-flash",
+      "steps": 1,
+      "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
+    }
+  }
+}

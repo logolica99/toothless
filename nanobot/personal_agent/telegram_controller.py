@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import html
-import ipaddress
 import json
 import logging
 import logging.handlers
@@ -18,9 +16,9 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,6 +29,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+from nanobot.personal_agent import desktop_viewer as desktop_viewer_module
 from nanobot.personal_agent.blog_setup import (
     OWNER as BLOG_OWNER,
 )
@@ -48,8 +47,12 @@ from nanobot.personal_agent.controller_lock import (
     ControllerAlreadyRunningError,
     acquire_controller_lock,
 )
-from nanobot.personal_agent import desktop_viewer as desktop_viewer_module
+from nanobot.personal_agent.conversation_title import (
+    fallback_conversation_title,
+    generate_conversation_title,
+)
 from nanobot.personal_agent.desktop_viewer import REMOTE_ORIGIN, DesktopViewer
+from nanobot.personal_agent.execution_wakeup import dispatcher_socket_path
 from nanobot.personal_agent.memory_store import MemoryStore
 from nanobot.personal_agent.opencode_task import (
     OpenCodeTaskRunner,
@@ -58,8 +61,10 @@ from nanobot.personal_agent.opencode_task import (
     parse_task_result,
 )
 from nanobot.personal_agent.remote_sessions import RemoteSessionStore
+from nanobot.personal_agent.runtime_lock import acquire_dispatcher_lock
 from nanobot.personal_agent.schedule_parser import parse_schedule_request
 from nanobot.personal_agent.schedule_store import ScheduleRecord, ScheduleStore
+from nanobot.personal_agent.supabase_store import SupabaseWebStore, owner_uuid
 from nanobot.personal_agent.task_store import TaskStatus, TaskStore, validate_task_id
 from nanobot.personal_agent.telegram_files import (
     MAX_OUTBOUND_FILES,
@@ -70,7 +75,13 @@ from nanobot.personal_agent.telegram_files import (
     prepare_upload,
     safe_filename,
 )
+from nanobot.personal_agent.web_agent_dispatcher import WebAgentDispatcher, WorkspaceAutoStartPolicy
+from nanobot.personal_agent.web_console_config import WebConsoleConfig
+from nanobot.personal_agent.web_host_state import WebHostStateStore
+from nanobot.personal_agent.worker_connection import remote_worker
 from nanobot.personal_agent.worker_readiness import worker_readiness
+from nanobot.personal_agent.worker_supervisor import read_status as worker_supervisor_status
+from nanobot.personal_agent.worker_supervisor import request_worker_start
 from nanobot.worker.execution_store import ExecutionRecord, SqliteExecutionStore
 from nanobot.worker.interface import (
     ExecutionStatus,
@@ -80,7 +91,6 @@ from nanobot.worker.interface import (
     WorkerUnavailableError,
     validate_execution_id,
 )
-from nanobot.worker.ssh_backend import SSHWorkerConfig, create_persistent_worker
 
 LOGGER = logging.getLogger("toothless.telegram")
 WORKER_NAME = "toothless-worker"
@@ -143,6 +153,23 @@ def _validate_remote_origin(value: str) -> str:
             "Set TOOTHLESS_REMOTE_ORIGIN in the protected Telegram env file to the HTTPS Tailscale Serve origin only"
         )
     return f"https://{parsed.netloc.lower()}"
+
+
+def _memory_explorer_diagnostic_category(line: str) -> str:
+    """Classify a child log line without retaining or emitting its contents."""
+    lowered = line.casefold()
+    if "sslcertverificationerror" in lowered or "certificate verify failed" in lowered:
+        return "tls_verification"
+    if "invalidpassworderror" in lowered or "authentication failed" in lowered:
+        return "authentication"
+    if "insufficientprivilegeerror" in lowered or "permission denied" in lowered:
+        return "database_privilege"
+    if "schema mismatch" in lowered or "schema is not fully installed" in lowered:
+        return "schema_validation"
+    if "address already in use" in lowered or "eaddrinuse" in lowered:
+        return "port_in_use"
+    match = re.search(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b", line)
+    return match.group(1)[:64] if match else "child_diagnostic"
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +251,14 @@ class UpdateStore:
             "callback_id TEXT PRIMARY KEY, action TEXT NOT NULL, target_id TEXT NOT NULL, data TEXT NOT NULL DEFAULT '', "
             "owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER, expires_at REAL NOT NULL, consumed_at REAL)"
         )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS web_run_authorizations ("
+            "run_id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, conversation_id TEXT NOT NULL, "
+            "request_id TEXT NOT NULL, objective_sha256 TEXT NOT NULL, workspace_reference TEXT NOT NULL, "
+            "profile TEXT NOT NULL, timeout_seconds INTEGER NOT NULL, max_steps INTEGER NOT NULL, "
+            "approved_at REAL NOT NULL, expires_at REAL NOT NULL, consumed_at REAL)"
+        )
+        self._web_host_state = WebHostStateStore(self._db)
 
     def next_offset(self) -> int:
         row = self._db.execute("SELECT MAX(update_id) FROM telegram_updates").fetchone()
@@ -301,6 +336,80 @@ class UpdateStore:
         self._db.commit()
         return {"action": str(row["action"]), "target_id": str(row["target_id"]), "data": str(row["data"])}
 
+    def authorize_web_run(self, run: dict[str, Any], owner_id: int, *, ttl_seconds: int = 300) -> bool:
+        """Persist a one-use grant for the exact run only after an owner-bound callback."""
+        return self._web_host_state.authorize_web_run(run, owner_id, ttl_seconds=ttl_seconds)
+
+    def has_web_run_authorization(self, run: dict[str, Any], owner_id: int) -> bool:
+        return self._web_host_state.has_web_run_authorization(run, owner_id)
+
+    def consume_web_run_authorization(self, run: dict[str, Any], owner_id: int) -> bool:
+        return self._web_host_state.consume_web_run_authorization(run, owner_id)
+
+    def choose_fair_web_run(self, candidates: list[dict[str, Any]], owner_id: int) -> dict[str, Any] | None:
+        return self._web_host_state.choose_fair_web_run(candidates, owner_id)
+
+    def record_web_run_dispatch(self, owner_id: int, conversation_id: str) -> None:
+        self._web_host_state.record_web_run_dispatch(owner_id, conversation_id)
+
+    def record_web_run_timing(self, run_id: str, stage: str, *, occurred_at: float | None = None) -> None:
+        self._web_host_state.record_web_run_timing(run_id, stage, occurred_at=occurred_at)
+
+    def web_run_timings(self, run_id: str) -> dict[str, float]:
+        return self._web_host_state.web_run_timings(run_id)
+
+    def record_web_run_duration(self, run_id: str, stage: str, duration_ms: int) -> None:
+        self._web_host_state.record_web_run_duration(run_id, stage, duration_ms)
+
+    def web_run_durations(self, run_id: str) -> dict[str, int]:
+        return self._web_host_state.web_run_durations(run_id)
+
+    def begin_run_reconciliation(self, run_id: str) -> int | None:
+        return self._web_host_state.begin_run_reconciliation(run_id)
+
+    def defer_run_reconciliation(self, run_id: str, failure_category: str) -> float | None:
+        return self._web_host_state.defer_run_reconciliation(run_id, failure_category)
+
+    def run_reconciliation_due(self, run_id: str) -> bool:
+        return self._web_host_state.run_reconciliation_due(run_id)
+
+    def run_reconciliation_exhausted(self, run_id: str) -> bool:
+        return self._web_host_state.run_reconciliation_exhausted(run_id)
+
+    def clear_run_reconciliation(self, run_id: str) -> None:
+        self._web_host_state.clear_run_reconciliation(run_id)
+
+    def revoke_web_run_authorization(self, run_id: str) -> None:
+        self._web_host_state.revoke_web_run_authorization(run_id)
+
+    def claim_title_attempt(self, conversation_id: str, model: str, first_message: str) -> int | None:
+        return self._web_host_state.claim_title_attempt(conversation_id, model, first_message)
+
+    def claim_next_title_job(self) -> dict[str, str] | None:
+        return self._web_host_state.claim_next_title_job()
+
+    def finish_title_attempt(
+        self, conversation_id: str, *, succeeded: bool, usage: Any = None,
+        input_tokens: int | None = None, output_tokens: int | None = None,
+        reasoning_tokens: int | None = None, opencode_step_count: int | None = None,
+        provider_response_count: int | None = None, finish_reason: str | None = None,
+        usage_status: str | None = None, latency_ms: int | None = None,
+    ) -> None:
+        self._web_host_state.finish_title_attempt(
+            conversation_id, succeeded=succeeded,
+            input_tokens=input_tokens if usage is None else getattr(usage, "input_tokens", input_tokens),
+            output_tokens=output_tokens if usage is None else getattr(usage, "output_tokens", output_tokens),
+            reasoning_tokens=reasoning_tokens if usage is None else getattr(usage, "reasoning_tokens", reasoning_tokens),
+            opencode_step_count=(opencode_step_count if usage is None
+                                 else getattr(usage, "opencode_step_count", opencode_step_count)),
+            provider_response_count=(provider_response_count if usage is None
+                                    else getattr(usage, "provider_response_count", provider_response_count)),
+            finish_reason=finish_reason if usage is None else getattr(usage, "finish_reason", finish_reason),
+            usage_status=(usage_status or "not_captured" if usage is None
+                          else getattr(usage, "usage_status", usage_status or "not_captured")),
+            latency_ms=latency_ms if usage is None else getattr(usage, "latency_ms", latency_ms),
+        )
+
     def close(self) -> None:
         self._db.close()
 
@@ -309,56 +418,15 @@ class UpdateStore:
 def _remote_worker(
     accepted_callback: Callable[[str], None] | None = None,
 ) -> Generator[WorkerInterface, None, None]:
-    """Create the existing strict SSH interface only for a running worker."""
-    if _worker_state() != "running":
-        raise WorkerUnavailableError("Ubuntu worker is not running")
-    readiness = worker_readiness()
-    if readiness.get("softnet_policy") != "verified" or readiness.get("dns_relay") != "ready":
-        raise WorkerUnavailableError("Protected Softnet/DNS launcher is not verified; start only with ops/worker/start.sh")
-    env = {"TART_HOME": TART_HOME, "PATH": TART_PATH, "HOME": str(Path.home()), "LANG": "C.UTF-8"}
-    try:
-        address = subprocess.run(
-            ["tart", "ip", WORKER_NAME],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=8,
-            env=env,
-        ).stdout.strip()
-        address = str(ipaddress.IPv4Address(address))
-        host_key_result = subprocess.run(
-            ["tart", "exec", WORKER_NAME, "sudo", "-n", "cat", "/etc/ssh/ssh_host_ed25519_key.pub"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=8,
-            env=env,
-        )
-        key_parts = host_key_result.stdout.strip().split()
-        if len(key_parts) < 2 or key_parts[0] != "ssh-ed25519":
-            raise ValueError("Tart returned an unexpected guest host key")
-        base64.b64decode(key_parts[1], validate=True)
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise WorkerUnavailableError("Could not obtain the running worker's trusted SSH identity") from exc
-
-    known_hosts_fd, known_hosts_name = tempfile.mkstemp(prefix="toothless-worker-known-hosts-")
-    known_hosts = Path(known_hosts_name)
-    try:
-        with os.fdopen(known_hosts_fd, "w", encoding="utf-8") as known_hosts_file:
-            known_hosts_file.write(f"{address} {key_parts[0]} {key_parts[1]}\n")
-        config = SSHWorkerConfig(
-            host=address,
-            username="admin",
-            identity_file=Path.home() / ".ssh" / "id_ed25519",
-            known_hosts_file=known_hosts,
-        )
-        yield create_persistent_worker(
-            config, execution_store=_execution_store(), accepted_callback=accepted_callback
-        )
-    except (OSError, ValueError) as exc:
-        raise WorkerUnavailableError("Pinned-key SSH worker configuration is unavailable") from exc
-    finally:
-        known_hosts.unlink(missing_ok=True)
+    """Legacy channel adapter to the shared protected worker connection."""
+    database = os.environ.get("TOOTHLESS_EXECUTION_DB")
+    with remote_worker(
+        Path(database).expanduser() if database else None,
+        accepted_callback=accepted_callback,
+        state_provider=_worker_state,
+        readiness_provider=worker_readiness,
+    ) as worker:
+        yield worker
 
 
 def _clean_text(value: str, *, limit: int) -> str:
@@ -585,11 +653,11 @@ def command_reply(text: str, *, worker_state: str) -> str:
             "/executions, /execution <execution_id>, /project <name> | <description>, /remember [project |] <fact>, "
             "/memory <query>, /memory-update <memory_id> | <correction>, /forget <memory_id>, "
             "/schedules, /schedule approve|pause|resume|cancel|show|latest <schedule_id>, "
-            "/start, /ping, /help, /worker, /status, /desktop, /remote [revoke], /web, /blog setup|status|cancel. "
+            "/start, /ping, /help, /worker, /status, /desktop, /remote [revoke], /web [pending], /blog setup|status|cancel. "
             "Attach a supported file with a task caption to create a queued file task. Upload limit: 512 KiB. "
             "Reply to a task message with a follow-up to queue a continuation. Reply Yes directly to its approval message "
             "to approve that exact proposal, or use /run. Memory writes require explicit owner wording and are independent of run approval. "
-            "Workspace tasks require approval; browser tasks use a separate profile."
+            "Workspace tasks require approval; browser tasks use a separate profile. Web run approval authorizes one exact request only."
         )
     if command == "/worker":
         return f"Ubuntu worker: {worker_state}. This query does not start or change the VM."
@@ -696,6 +764,14 @@ class TelegramController:
         self.blog_setup_store = BlogSetupStore(self.task_store.path.parent / "blog-setup.sqlite3")
         self.remote_sessions.advance_epoch()
         self._memory_explorer_process: asyncio.subprocess.Process | None = None
+        self._memory_explorer_lock = asyncio.Lock()
+        self._memory_explorer_supervisor_task: asyncio.Task[None] | None = None
+        self._memory_explorer_closing = False
+        self._memory_explorer_output_tasks: set[asyncio.Task[None]] = set()
+        self._memory_explorer_error_category: str | None = None
+        self._memory_explorer_logged_categories: set[str] = set()
+        self._memory_explorer_ready_reported = False
+        self._memory_explorer_unready_reported = False
         for task in self.task_store.list_latest(100):
             self._sync_task_graph(task.task_id)
         self._attachment_storage = AttachmentStorage(self.task_store.path.parent / "attachments")
@@ -706,6 +782,14 @@ class TelegramController:
         self._last_poll_ok = 0.0
         self._active_task_run: asyncio.Task[None] | None = None
         self._schedule_loop_task: asyncio.Task[None] | None = None
+        self._dispatcher_wake = asyncio.Event()
+        self._dispatcher_wake_server: asyncio.AbstractServer | None = None
+        self._dispatcher_wake_path: Path | None = None
+        self._dispatcher_wake_identity: tuple[int, int] | None = None
+        self._web_agent_dispatcher: WebAgentDispatcher | None = None
+        self._web_agent_store: SupabaseWebStore | None = None
+        self._web_agent_prepared = False
+        self._web_agent_retry_after = 0.0
         self.desktop_viewer = DesktopViewer(self._capture_desktop_screenshot)
         self.desktop_viewer.invalidate_stale_token()
 
@@ -824,6 +908,7 @@ class TelegramController:
             return
         bound_task_id: str | None = replied_task_id
         pending_task_id: str | None = None
+        pending_web_run_id: str | None = None
         is_plain_text = bool(message.strip()) and not command.startswith("/")
         if is_plain_text and _AFFIRMATIVE.fullmatch(message.strip()):
             if reply_message_id is None:
@@ -915,7 +1000,10 @@ class TelegramController:
                 elif command == "/remote":
                     reply = await self._remote_reply(chat_id, revoke=argument.casefold() == "revoke")
                 elif command == "/web":
-                    reply = await self._web_reply(chat_id)
+                    if argument.casefold() == "pending":
+                        reply, pending_web_run_id = await self._web_pending_approval_reply()
+                    else:
+                        reply = await self._web_reply(chat_id)
                 elif command == "/blog":
                     reply = self._blog_setup_reply()
                 elif command == "/task":
@@ -949,6 +1037,7 @@ class TelegramController:
         elif command == "/start":
             reply = await self._status_reply()
         await self._send_text(chat_id, reply, task_id=bound_task_id, pending_approval_task_id=pending_task_id,
+                              pending_web_run_id=pending_web_run_id,
                               status_panel=command in {"/status", "/start"}, desktop_panel=command == "/desktop",
                               remote_panel=command == "/remote" and argument.casefold() != "revoke")
         if command in {
@@ -961,19 +1050,105 @@ class TelegramController:
         else:
             LOGGER.info("Handled authorized text message; autonomous dispatch is disabled")
 
+    def _start_memory_explorer_supervisor(self) -> None:
+        task = self._memory_explorer_supervisor_task
+        if self._memory_explorer_closing or (task is not None and not task.done()):
+            return
+        if task is not None:
+            if task.cancelled():
+                category = "cancelled"
+            else:
+                try:
+                    error = task.exception()
+                except asyncio.CancelledError:
+                    category = "cancelled"
+                else:
+                    category = type(error).__name__ if error is not None else "completed"
+            LOGGER.warning("Managed Memory Explorer supervisor stopped (category=%s); restarting", category)
+        self._memory_explorer_supervisor_task = asyncio.create_task(
+            self._supervise_memory_explorer(), name="toothless-memory-explorer-supervisor",
+        )
+
+    async def _supervise_memory_explorer(self) -> None:
+        backoff = 1.0
+        unhealthy_checks = 0
+        healthy_since: float | None = None
+        while not self._memory_explorer_closing:
+            process = self._memory_explorer_process
+            try:
+                ready = await self._ensure_memory_explorer()
+                process = self._memory_explorer_process
+                if ready and process is not None:
+                    unhealthy_checks = 0
+                    now = time.monotonic()
+                    if healthy_since is None:
+                        healthy_since = now
+                    elif now - healthy_since >= 60.0:
+                        backoff = 1.0
+                        healthy_since = now
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    # The next ensure call records the exit and starts a fresh child.
+                    healthy_since = None
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 60.0)
+                    continue
+
+                healthy_since = None
+                unhealthy_checks += 1
+                if process is not None and process.returncode is None and unhealthy_checks >= 3:
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        process.kill()
+                        await process.wait()
+                    unhealthy_checks = 0
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                healthy_since = None
+                LOGGER.warning(
+                    "Managed Memory Explorer supervisor retrying (error_type=%s)", type(exc).__name__,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+
     async def _ensure_memory_explorer(self) -> bool:
+        async with self._memory_explorer_lock:
+            return await self._ensure_memory_explorer_locked()
+
+    async def _ensure_memory_explorer_locked(self) -> bool:
         process = self._memory_explorer_process
         if process is not None and process.returncode is None:
+            if not await self._memory_explorer_http_probe():
+                if self._memory_explorer_ready_reported:
+                    LOGGER.warning("Managed Memory Explorer HTTP readiness failed (status=unavailable)")
+                    self._memory_explorer_ready_reported = False
+                if not self._memory_explorer_unready_reported:
+                    LOGGER.warning("Managed Memory Explorer process is alive but HTTP readiness failed")
+                    self._memory_explorer_unready_reported = True
+                return False
+            if not self._memory_explorer_ready_reported:
+                LOGGER.info("Managed Memory Explorer HTTP readiness passed (port=8768 status=200)")
+                self._memory_explorer_ready_reported = True
+            self._memory_explorer_unready_reported = False
             return True
+        if process is not None and process.returncode is not None:
+            await asyncio.gather(*self._memory_explorer_output_tasks, return_exceptions=True)
+            LOGGER.warning(
+                "Managed Memory Explorer process exited (exit_code=%s error_category=%s)",
+                process.returncode, self._memory_explorer_error_category or "not_reported",
+            )
+            self._memory_explorer_output_tasks.clear()
         self._memory_explorer_process = None
-        try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 8768), timeout=0.25)
-        except (OSError, asyncio.TimeoutError):
-            pass
-        else:
-            writer.close()
-            await writer.wait_closed()
+        if await self._memory_explorer_http_probe():
             # An unmanaged listener cannot be trusted with the one-use grant database.
+            LOGGER.warning("Managed Memory Explorer startup refused (category=unmanaged_port_listener)")
             return False
         repository = Path(__file__).resolve().parents[2]
         child_env = {
@@ -988,27 +1163,98 @@ class TelegramController:
             process = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "nanobot.personal_agent.memory_explorer", "--managed",
                 cwd=repository, env=child_env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("Managed Memory Explorer spawn failed (error_type=%s)", type(exc).__name__)
             return False
         self._memory_explorer_process = process
+        self._memory_explorer_error_category = None
+        self._memory_explorer_logged_categories.clear()
+        self._memory_explorer_ready_reported = False
+        self._memory_explorer_unready_reported = False
+        self._memory_explorer_output_tasks = {
+            asyncio.create_task(self._read_memory_explorer_output(process.stdout, "stdout")),
+            asyncio.create_task(self._read_memory_explorer_output(process.stderr, "stderr")),
+        }
         for _ in range(30):
             if process.returncode is not None:
+                await asyncio.gather(*self._memory_explorer_output_tasks, return_exceptions=True)
                 self._memory_explorer_process = None
+                LOGGER.warning(
+                    "Managed Memory Explorer exited before readiness (exit_code=%s error_category=%s)",
+                    process.returncode, self._memory_explorer_error_category or "not_reported",
+                )
                 return False
-            try:
-                _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 8768), timeout=0.2)
-            except (OSError, asyncio.TimeoutError):
+            if not await self._memory_explorer_http_probe():
                 await asyncio.sleep(0.1)
                 continue
-            writer.close()
-            await writer.wait_closed()
+            LOGGER.info("Managed Memory Explorer HTTP readiness passed (port=8768 status=200)")
+            self._memory_explorer_ready_reported = True
             return True
         process.terminate()
         await process.wait()
+        await asyncio.gather(*self._memory_explorer_output_tasks, return_exceptions=True)
         self._memory_explorer_process = None
+        LOGGER.warning(
+            "Managed Memory Explorer readiness timed out (exit_code=%s error_category=%s)",
+            process.returncode, self._memory_explorer_error_category or "not_reported",
+        )
         return False
+
+    async def _memory_explorer_http_probe(self) -> bool:
+        """Require a bounded HTTP response instead of accepting a bare TCP listener."""
+        writer: asyncio.StreamWriter | None = None
+        try:
+            async def exchange() -> bool:
+                nonlocal writer
+                reader, writer = await asyncio.open_connection("127.0.0.1", 8768)
+                writer.write(
+                    b"GET /memory/app/login HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1:8768\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                await writer.drain()
+                status_line = await reader.readline()
+                if len(status_line) > 1024:
+                    return False
+                parts = status_line.decode("ascii", errors="strict").split()
+                return len(parts) >= 2 and parts[0] == "HTTP/1.1" and parts[1] == "200"
+
+            return await asyncio.wait_for(exchange(), timeout=1.0)
+        except (OSError, UnicodeError, ValueError, asyncio.TimeoutError):
+            return False
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+    async def _read_memory_explorer_output(
+        self, stream: asyncio.StreamReader | None, source: str,
+    ) -> None:
+        if stream is None:
+            return
+        while True:
+            try:
+                line = await stream.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                self._memory_explorer_error_category = "oversized_child_log_line"
+                return
+            if not line:
+                return
+            text = line.decode("utf-8", errors="replace").strip()
+            if source == "stdout" and text.startswith("Memory Explorer ready on 127.0.0.1:"):
+                LOGGER.info("Managed Memory Explorer announced readiness")
+            elif source == "stderr":
+                category = _memory_explorer_diagnostic_category(text)
+                self._memory_explorer_error_category = category
+                if category != "child_diagnostic" and category not in self._memory_explorer_logged_categories:
+                    if len(self._memory_explorer_logged_categories) < 8:
+                        self._memory_explorer_logged_categories.add(category)
+                        LOGGER.warning("Managed Memory Explorer reported diagnostic (category=%s)", category)
 
     async def _remote_reply(self, chat_id: int, *, revoke: bool = False) -> str:
         if revoke:
@@ -1033,8 +1279,120 @@ class TelegramController:
         return (
             "Private Toothless console · HTTPS on your tailnet\n"
             f"Open {REMOTE_ORIGIN}/memory/app/ and enter this one-use code: `{code}`. "
-            "Agent execution from the web console is not enabled yet; this code grants only the authenticated application session."
+            "Review and approve each one-run request in the website. Automatic execution remains disabled."
         )
+
+    async def _open_web_agent_store(self) -> SupabaseWebStore:
+        config = WebConsoleConfig()
+        dsn = config.get_dsn()
+        if not dsn:
+            raise RuntimeError("Supabase runtime configuration is unavailable")
+        store = SupabaseWebStore(dsn, owner_uuid(self.config.owner_id), ssl_context=config.create_ssl_context())
+        await store.connect()
+        await store.verify_schema()
+        await store.verify_agent_execution_schema()
+        return store
+
+    async def _web_pending_approval_reply(self) -> tuple[str, str | None]:
+        store: SupabaseWebStore | None = None
+        try:
+            store = await self._open_web_agent_store()
+            runs = await store.pending_agent_run_approvals(limit=5)
+            if not runs:
+                return "No web execution requests are waiting for approval.", None
+            run = runs[0]
+            run_id = str(run["id"])
+            objective = run.get("objective")
+            if not isinstance(objective, str) or len(objective) > 2_000:
+                return f"Run {run_id} is too long to present safely in Telegram. No approval button was created; shorten the request in the website.", None
+            disclosure = (
+                "One-run scope: rootless Ubuntu workspace profile; general shell, workspace file tools, and child processes; "
+                "public outbound network is reachable through the protected guest network, with no per-process destination allowlist. "
+                "The same guest identity can access its guest-local OpenCode authentication data. Host credentials and host mounts are not exposed. "
+                "No browser profile or attachments. Limit: 120 seconds and 12 steps. This is not a hard external-write sandbox; "
+                "approve only if you accept that the exact request could cause external side effects."
+            )
+            text = (
+                f"Website request awaiting approval · {run_id}\n"
+                f"Conversation: {run['conversation_id']}\n"
+                f"Exact request:\n{objective}\n\n"
+                f"Capabilities and limits:\n{disclosure}\n\n"
+                "Approving authorizes this run once only; it does not enable automatic execution."
+            )
+            return text, run_id
+        except (OSError, PermissionError, RuntimeError, ValueError, LookupError) as exc:
+            LOGGER.warning("Web approval lookup failed (error_type=%s)", type(exc).__name__)
+            return "Web approval storage is unavailable. No execution was authorized.", None
+        finally:
+            if store is not None:
+                await store.close()
+
+    async def _apply_web_run_approval(self, action: str, run_id: str) -> str:
+        approval_received_at = time.time()
+        try:
+            parsed_id = uuid.UUID(run_id)
+        except ValueError:
+            return "That web approval is invalid. Nothing was authorized."
+        store: SupabaseWebStore | None = None
+        try:
+            store = await self._open_web_agent_store()
+            run = await store.get_agent_run(parsed_id)
+            if (run is None or run.get("state") != "awaiting_approval"
+                    or run.get("permission_scope") != "workspace-v1-once"):
+                return "That web request is no longer pending. Nothing changed."
+            if action == "web_run_reject":
+                await store.finish_agent_run(parsed_id, "cancelled")
+                return f"Web run {run_id} was rejected. It was not started."
+            if not self.store.authorize_web_run(run, self.config.owner_id):
+                return "A one-run authorization could not be recorded or no longer matches this request. Nothing started."
+            self.store.record_web_run_timing(run_id, "approval_received", occurred_at=approval_received_at)
+            try:
+                await store.transition_agent_run(parsed_id, "queued", phase="queued")
+            except Exception:
+                self.store.revoke_web_run_authorization(run_id)
+                raise
+            self.store.record_web_run_timing(run_id, "approval_persisted")
+            self.store.record_web_run_timing(run_id, "run_queued")
+            self._dispatcher_wake.set()
+            self.store.record_web_run_timing(run_id, "dispatcher_notified")
+            startup = None
+            try:
+                startup = await request_worker_start("authorized_queue")
+            except (OSError, asyncio.TimeoutError, ValueError):
+                LOGGER.info("Protected worker supervisor unavailable after approval; run remains durably queued")
+            if isinstance(startup, dict) and startup.get("accepted") is True:
+                self.store.record_web_run_timing(run_id, "worker_start_requested")
+            if isinstance(startup, dict) and startup.get("accepted") is False:
+                return (
+                    f"Approved exactly one run {run_id}. It remains durably queued, but worker startup is blocked "
+                    "by owner-requested maintenance. Resume the worker when maintenance is complete."
+                )
+            if not isinstance(startup, dict) or startup.get("accepted") is not True:
+                return (
+                    f"Approved exactly one run {run_id}. It remains durably queued; the protected worker "
+                    "supervisor did not acknowledge the start request, and the controller will retry dispatch checks."
+                )
+            worker_state = worker_supervisor_status().get("state")
+            if worker_state == "ready":
+                return (
+                    f"Approved exactly one run {run_id}. The protected worker is ready; the controller will "
+                    "dispatch it as soon as the existing execution slot is available."
+                )
+            if worker_state in {"starting", "checking_readiness"}:
+                return (
+                    f"Approved exactly one run {run_id}. The protected worker is starting or undergoing readiness "
+                    "checks; dispatch will begin only after all checks pass."
+                )
+            return (
+                f"Approved exactly one run {run_id}. The request is durably queued and the protected supervisor "
+                "accepted the start request; the live worker status will update as startup begins."
+            )
+        except (OSError, PermissionError, RuntimeError, ValueError, LookupError) as exc:
+            LOGGER.warning("Web one-run approval failed (error_type=%s)", type(exc).__name__)
+            return "The one-run approval could not be completed safely. No new execution was authorized."
+        finally:
+            if store is not None:
+                await store.close()
 
     def _blog_setup_reply(self) -> str:
         state = self.blog_setup_store.snapshot()
@@ -1169,13 +1527,15 @@ class TelegramController:
 
     async def _send_text(
         self, chat_id: int, text: str, *, task_id: str | None = None,
-        pending_approval_task_id: str | None = None, memory_ids: tuple[str, ...] = (),
+        pending_approval_task_id: str | None = None, pending_web_run_id: str | None = None,
+        memory_ids: tuple[str, ...] = (),
         schedule_id: str | None = None, schedule_ids: tuple[str, ...] = (), status_panel: bool = False,
         desktop_panel: bool = False, remote_panel: bool = False, blog_setup_panel: bool = False,
         blog_enrollment: bool = False, blog_proposal_id: str | None = None,
     ) -> int | None:
         keyboard, callbacks = self._keyboard_for_message(
-            chat_id, task_id=task_id, pending_task_id=pending_approval_task_id, schedule_id=schedule_id,
+            chat_id, task_id=task_id, pending_task_id=pending_approval_task_id,
+            web_run_id=pending_web_run_id, schedule_id=schedule_id,
             schedule_ids=schedule_ids, memory_ids=memory_ids, status_panel=status_panel,
             desktop_panel=desktop_panel, remote_panel=remote_panel, blog_setup_panel=blog_setup_panel,
             blog_enrollment=blog_enrollment, blog_proposal_id=blog_proposal_id,
@@ -1203,11 +1563,16 @@ class TelegramController:
             return message_id
         return None
 
-    def _new_callback(self, action: str, target_id: str, chat_id: int, *, data: str = "") -> str:
-        return self.store.create_callback(action, target_id, self.config.owner_id, chat_id, data=data)
+    def _new_callback(
+        self, action: str, target_id: str, chat_id: int, *, data: str = "", ttl_seconds: int = 3600,
+    ) -> str:
+        return self.store.create_callback(
+            action, target_id, self.config.owner_id, chat_id, data=data, ttl_seconds=ttl_seconds,
+        )
 
     def _keyboard_for_message(
         self, chat_id: int, *, task_id: str | None = None, pending_task_id: str | None = None,
+        web_run_id: str | None = None,
         schedule_id: str | None = None, schedule_ids: tuple[str, ...] = (), memory_ids: tuple[str, ...] = (),
         status_panel: bool = False,
         desktop_panel: bool = False,
@@ -1223,6 +1588,12 @@ class TelegramController:
                 callback = self._new_callback(action, "status", chat_id)
                 callbacks.append(callback)
                 rows.append([{"text": label, "callback_data": callback}])
+        elif web_run_id:
+            approve = self._new_callback("web_run_approve", web_run_id, chat_id, ttl_seconds=600)
+            reject = self._new_callback("web_run_reject", web_run_id, chat_id, ttl_seconds=600)
+            callbacks.extend((approve, reject))
+            rows.append([{"text": "✓ Approve this one run", "callback_data": approve},
+                         {"text": "Reject", "callback_data": reject}])
         elif desktop_panel:
             for action, label in (
                 ("desktop_screenshot", "📸 Screenshot"), ("desktop_refresh", "🔄 Refresh"),
@@ -1731,6 +2102,8 @@ class TelegramController:
                     response = self._start_task_reply(target, chat_id)
                 else:
                     response = f"Task {target} was declined and cancelled. It was not started."
+            elif action in {"web_run_approve", "web_run_reject"}:
+                response = await self._apply_web_run_approval(action, target)
             elif action == "task_cancel":
                 record = self.task_store.get(target)
                 response = await self._cancel_reply(target) if record and record.status in {TaskStatus.QUEUED, TaskStatus.DISPATCHING, TaskStatus.RUNNING, TaskStatus.CANCELLING} else "That task is already terminal; nothing changed."
@@ -2633,6 +3006,7 @@ class TelegramController:
             self._execute_task(task, execution_id, chat_id),
             name=f"toothless-task-{task.task_id}",
         )
+        self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
         mode_note = (
             " The approved visible browser starts only after worker acknowledgement; use Watch Live to observe it."
             if candidate is not None and needs_visible_browser(candidate.request + "\n" + candidate.instructions)
@@ -2988,6 +3362,8 @@ class TelegramController:
 
     async def _schedule_loop(self) -> None:
         while True:
+            self._start_memory_explorer_supervisor()
+            self._dispatcher_wake.clear()
             try:
                 for occurrence in self.schedule_store.pending_notifications():
                     schedule = self.schedule_store.schedule_for_occurrence(occurrence.occurrence_id)
@@ -3000,11 +3376,192 @@ class TelegramController:
                 due = self.schedule_store.claim_due()
                 for occurrence in due:
                     await self._dispatch_schedule_occurrence(occurrence)
+                await self._dispatch_web_agent_if_available()
             except asyncio.CancelledError:
                 raise
             except (OSError, sqlite3.Error, ValueError, RuntimeError):
                 LOGGER.warning("Scheduled task tick failed; no retry was issued for an existing occurrence")
-            await asyncio.sleep(1)
+            try:
+                await asyncio.wait_for(self._dispatcher_wake.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _start_dispatcher_wakeup_server(self) -> None:
+        path = dispatcher_socket_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = path.parent.lstat()
+        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+                or stat.S_ISLNK(info.st_mode)):
+            raise PermissionError("dispatcher wake directory must be owner-only")
+        if path.exists() or path.is_symlink():
+            item = path.lstat()
+            if (not stat.S_ISSOCK(item.st_mode) or item.st_uid != os.getuid()):
+                raise PermissionError("refusing to replace an untrusted dispatcher wake path")
+            path.unlink()
+        self._dispatcher_wake_server = await asyncio.start_unix_server(self._handle_dispatcher_wakeup, path=str(path))
+        os.chmod(path, 0o600)
+        wake_info = path.lstat()
+        self._dispatcher_wake_path = path
+        self._dispatcher_wake_identity = (wake_info.st_dev, wake_info.st_ino)
+
+    async def _handle_dispatcher_wakeup(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> None:
+        accepted = False
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=0.5)
+            if raw == b'{"action":"wake"}\n':
+                self._dispatcher_wake.set()
+                accepted = True
+        except (OSError, asyncio.TimeoutError):
+            pass
+        writer.write(b'{"accepted":true}\n' if accepted else b'{"accepted":false}\n')
+        try:
+            await writer.drain()
+        except OSError:
+            pass
+        writer.close()
+        await writer.wait_closed()
+
+    async def _dispatch_web_agent_if_available(self) -> None:
+        """Use the controller's existing slot for auto-approved or exact one-shot web runs."""
+        if time.monotonic() < self._web_agent_retry_after:
+            return
+        if self._active_task_run is not None and not self._active_task_run.done():
+            return
+        if self._active_task_run is not None:
+            self._active_task_run = None
+        if self.task_store.active_tasks():
+            return
+        config = WebConsoleConfig()
+        try:
+            policy_id = config.get_execution_policy()
+        except (OSError, PermissionError, ValueError):
+            LOGGER.warning("Web agent policy configuration is unavailable; execution remains disabled")
+            return
+        if self._web_agent_dispatcher is not None:
+            self._web_agent_dispatcher.policy = WorkspaceAutoStartPolicy(policy_id=policy_id)
+        if self._web_agent_dispatcher is None:
+            policy = WorkspaceAutoStartPolicy(policy_id=policy_id)
+            try:
+                dsn = config.get_dsn()
+                if dsn is None:
+                    LOGGER.warning("Web agent policy is enabled without a configured database; no run was dispatched")
+                    self._web_agent_retry_after = time.monotonic() + 5
+                    return
+                self._web_agent_store = SupabaseWebStore(
+                    dsn, owner_uuid(self.config.owner_id), ssl_context=config.create_ssl_context(),
+                )
+                self._web_agent_dispatcher = WebAgentDispatcher(
+                    self._web_agent_store, self.execution_store, self._worker_provider, policy,
+                    authorization_store=self.store, owner_id=self.config.owner_id,
+                )
+            except (OSError, PermissionError, ValueError):
+                LOGGER.warning("Web agent configuration could not be loaded; execution remains disabled")
+                self._web_agent_store = None
+                self._web_agent_dispatcher = None
+                return
+        dispatcher = self._web_agent_dispatcher
+        try:
+            if not self._web_agent_prepared:
+                await dispatcher.prepare()
+                self._web_agent_prepared = True
+            self._web_agent_retry_after = 0.0
+            unresolved = await dispatcher.store.unresolved_agent_runs()
+            if unresolved:
+                # An uncertain record blocks all new dispatch until an operator resolves it.
+                run = unresolved[0]
+                if run.get("state") == "uncertain":
+                    return
+                dispatcher.reserve_reconciliation(uuid.UUID(str(run["id"])))
+                self._active_task_run = asyncio.create_task(
+                    dispatcher.reconcile_existing(run), name=f"toothless-web-reconcile-{run['id']}"
+                )
+                self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
+                return
+            run = await dispatcher.claim_one()
+            if run is None and await dispatcher.has_eligible_queued_run():
+                if worker_supervisor_status().get("state") == "ready":
+                    dispatcher.invalidate_readiness()
+                if not await dispatcher.worker_is_ready():
+                    try:
+                        await request_worker_start("authorized_queue")
+                    except (OSError, asyncio.TimeoutError, ValueError):
+                        LOGGER.info("Protected worker startup request unavailable; approved run remains queued")
+                    return
+                # The readiness cache may have changed between queue inspection and claim.
+                dispatcher.invalidate_readiness()
+                run = await dispatcher.claim_one()
+            if run is not None:
+                run_id = uuid.UUID(str(run["id"]))
+                self.store.record_web_run_timing(
+                    str(run_id), "worker_ready", occurred_at=dispatcher.last_readiness_confirmed_at,
+                )
+                self.store.record_web_run_timing(str(run_id), "run_claimed")
+                self._active_task_run = asyncio.create_task(
+                    dispatcher.dispatch_claimed(run), name=f"toothless-web-run-{run_id.hex}"
+                )
+                self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
+            elif await dispatcher.worker_is_ready():
+                title_job = self.store.claim_next_title_job()
+                if title_job is not None:
+                    conversation_id = uuid.UUID(title_job["conversation_id"])
+                    self._active_task_run = asyncio.create_task(
+                        self._execute_conversation_title(title_job),
+                        name=f"toothless-title-{conversation_id.hex}",
+                    )
+                    self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("Web agent dispatch deferred (error_type=%s)", type(exc).__name__)
+            self._web_agent_retry_after = time.monotonic() + 5
+            await dispatcher.reset_connection()
+            self._web_agent_prepared = False
+
+    async def _execute_conversation_title(self, title_job: dict[str, str]) -> None:
+        """Run one claimed no-tools title request through the protected Ubuntu OpenCode profile."""
+        conversation_id = title_job["conversation_id"]
+        succeeded = False
+        generated = None
+        try:
+            store = self._web_agent_store
+            if store is None:
+                return
+            current = await store.get_conversation(uuid.UUID(conversation_id))
+            if current is None:
+                succeeded = True
+                return
+            generated = await generate_conversation_title(
+                title_job["first_message"], title_job["model"], self._worker_provider,
+                execution_id=f"opencode-title-{uuid.UUID(conversation_id).hex}",
+            )
+            if generated is None or generated.title is None:
+                return
+            expected_updated_at = datetime.fromisoformat(str(current["updated_at"]))
+            await store.update_generated_conversation_title(
+                uuid.UUID(conversation_id), generated.title,
+                expected_title=fallback_conversation_title(title_job["first_message"]),
+                expected_updated_at=expected_updated_at,
+            )
+            succeeded = True
+            LOGGER.info("OpenCode conversation title settled (model=%s)", title_job["model"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("OpenCode conversation title failed (error_type=%s)", type(exc).__name__)
+        finally:
+            self.store.finish_title_attempt(
+                conversation_id, succeeded=succeeded,
+                input_tokens=generated.input_tokens if generated else None,
+                output_tokens=generated.output_tokens if generated else None,
+                reasoning_tokens=generated.reasoning_tokens if generated else None,
+                opencode_step_count=generated.opencode_step_count if generated else None,
+                provider_response_count=generated.provider_response_count if generated else None,
+                finish_reason=generated.finish_reason if generated else None,
+                usage_status=generated.usage_status if generated else "not_captured",
+                latency_ms=generated.latency_ms if generated else None,
+            )
 
     async def _dispatch_schedule_occurrence(self, occurrence: Any) -> None:
         schedule = self.schedule_store.schedule_for_occurrence(occurrence.occurrence_id)
@@ -3075,6 +3632,7 @@ class TelegramController:
                 ),
                 name=f"toothless-scheduled-{occurrence.occurrence_id}",
             )
+            self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             await self._send_schedule_notice(
                 occurrence, schedule, status="failed", error=_clean_text(str(exc), limit=400)
@@ -3210,6 +3768,8 @@ class TelegramController:
                 )
 
     async def run(self) -> None:
+        # The private website is a controller-owned service, not a Telegram command side effect.
+        self._start_memory_explorer_supervisor()
         # Validate the token before polling, while retrying startup network/rate failures.
         while True:
             try:
@@ -3231,6 +3791,7 @@ class TelegramController:
         # controller was down; record and notify it instead of replaying it.
         for occurrence in self.schedule_store.claim_due(grace_seconds=0):
             await self._dispatch_schedule_occurrence(occurrence)
+        await self._start_dispatcher_wakeup_server()
         self._schedule_loop_task = asyncio.create_task(self._schedule_loop(), name="toothless-scheduler")
         while True:
             try:
@@ -3253,6 +3814,11 @@ class TelegramController:
                 await asyncio.sleep(5)
 
     async def close(self) -> None:
+        self._memory_explorer_closing = True
+        supervisor, self._memory_explorer_supervisor_task = self._memory_explorer_supervisor_task, None
+        if supervisor is not None and not supervisor.done():
+            supervisor.cancel()
+            await asyncio.gather(supervisor, return_exceptions=True)
         await self.desktop_viewer.close()
         self.remote_sessions.revoke()
         process, self._memory_explorer_process = self._memory_explorer_process, None
@@ -3263,12 +3829,32 @@ class TelegramController:
             except asyncio.TimeoutError:
                 process.kill()
                 await process.wait()
+        if self._memory_explorer_output_tasks:
+            await asyncio.gather(*self._memory_explorer_output_tasks, return_exceptions=True)
+            self._memory_explorer_output_tasks.clear()
         if self._schedule_loop_task is not None and not self._schedule_loop_task.done():
             self._schedule_loop_task.cancel()
             await asyncio.gather(self._schedule_loop_task, return_exceptions=True)
+        if self._dispatcher_wake_server is not None:
+            self._dispatcher_wake_server.close()
+            await self._dispatcher_wake_server.wait_closed()
+            self._dispatcher_wake_server = None
+        wake_path, wake_identity = self._dispatcher_wake_path, self._dispatcher_wake_identity
+        self._dispatcher_wake_path = None
+        self._dispatcher_wake_identity = None
+        try:
+            wake_info = wake_path.lstat() if wake_path is not None else None
+            if (wake_info is not None and stat.S_ISSOCK(wake_info.st_mode)
+                    and wake_info.st_uid == os.getuid()
+                    and wake_identity == (wake_info.st_dev, wake_info.st_ino)):
+                wake_path.unlink()
+        except FileNotFoundError:
+            pass
         if self._active_task_run is not None and not self._active_task_run.done():
             self._active_task_run.cancel()
             await asyncio.gather(self._active_task_run, return_exceptions=True)
+        if self._web_agent_store is not None:
+            await self._web_agent_store.close()
         self.store.close()
         self.remote_sessions.close()
         self.blog_setup_store.close()
@@ -3300,6 +3886,7 @@ class TelegramController:
                 self._reconcile_task(task, execution_id),
                 name=f"toothless-reconcile-{task.task_id}",
             )
+            self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
         for task in self.task_store.list_latest(100):
             if task.status is TaskStatus.SUCCEEDED and _expects_task_files(task.request + "\n" + task.instructions):
                 await self._send_task_files(task.task_id, self.config.owner_id)
@@ -3317,6 +3904,7 @@ class TelegramController:
                 self._continue_reconciliation(task, execution_id),
                 name=f"toothless-poll-{task.task_id}",
             )
+            self._active_task_run.add_done_callback(lambda _task: self._dispatcher_wake.set())
             return
         await self._save_reconciled_result(task, execution_id, snapshot)
 
@@ -3413,6 +4001,16 @@ def main() -> None:
         LOGGER.error("Could not establish the controller singleton lock (%s)", type(exc).__name__)
         sys.exit(1)
     try:
+        dispatcher_lock_fd = acquire_dispatcher_lock()
+    except RuntimeError:
+        os.close(lock_fd)
+        LOGGER.error("Another Toothless process already owns the execution dispatcher")
+        sys.exit(75)
+    except Exception as exc:
+        os.close(lock_fd)
+        LOGGER.error("Could not establish the execution dispatcher lock (%s)", type(exc).__name__)
+        sys.exit(1)
+    try:
         asyncio.run(_run())
     except KeyboardInterrupt:
         LOGGER.info("Telegram controller stopped")
@@ -3421,6 +4019,7 @@ def main() -> None:
         LOGGER.error("Telegram controller stopped (%s)", type(exc).__name__)
         sys.exit(1)
     finally:
+        os.close(dispatcher_lock_fd)
         os.close(lock_fd)
 
 

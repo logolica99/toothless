@@ -28,9 +28,24 @@ from urllib.parse import urlsplit
 MODEL = "opencode-go/glm-5.3"
 VERSION = "2.3.0"
 CONFIG = Path("/etc/toothless/opencode.json")
-CONFIG_SHA256 = "0b31a03d896e07b62f68f9b2499715bce125423d75b3393b991f47086678ff23"
+CONFIG_SHA256 = "a0ec62ae440ec4eb8ec8028226fc319b385de49bc1a16060823a792a3ad15c30"
+TITLE_CONFIG = Path("/etc/toothless/opencode-title.json")
+TITLE_CONFIG_SHA256 = "1810eb2a555816f0872e68f6bb21440499bdfcb9913d53fed7582c2909b33aed"
+TITLE_MODEL = "opencode-go/glm-5.3-flash"
+TITLE_MODEL_RUN = f"{TITLE_MODEL}#toothless-title-256"
+TITLE_OUTPUT_TOKEN_LIMIT = 256
+TITLE_INPUT_CHAR_LIMIT = 600
 CONFIG_BROWSER = Path("/etc/toothless/browser.json")
 CONFIG_BROWSER_SHA256 = "95d5e9020f1e069de48a9a0fbeb2de57966044760ff628e309afe5f6f3a65c53"
+CONFIG_AUTONOMOUS = Path("/etc/toothless/opencode-autonomous.json")
+CONFIG_AUTONOMOUS_SHA256 = "c7632dbce4362e887dc3c66cb4d4f0099319f27ea33428e4e42a7b10add6e648"
+AUTONOMOUS_BROKER_SHA256 = "ffc49228a8560265f9a340c0adf742592e0d69d9636c2122761bfc438af9f698"
+AUTONOMOUS_WORKER_SHA256 = "142f5e8706ca57b75151f0af94429359a0fa172c2e61c9236c61827a781724af"
+AUTONOMOUS_MCP_SHA256 = "2c063ebdd42f3d451aee7f948fdd1733929270104137f7d238e63c80c149cc0c"
+AUTONOMOUS_VERIFIER_SHA256 = "88ab26f1815949a5edae6bc5aa6ffdb32d8e6c2510a8bebf2b0c56d760f6fea1"
+AUTONOMOUS_SERVICE_SHA256 = "3f7b5d84724d84966d4b61fcf937e2991805fd23bdce4e9f12fe5624087b2290"
+AUTONOMOUS_SOCKET_SHA256 = "27281b58052da6f9e7f7983a7377ecc74b9e5ed2a659fab0cf91b8d9a85d7a3f"
+AUTONOMOUS_TMPFILES_SHA256 = "3548c0944f6f9dbd70a360e1a1bfd1b3cdd58826cf85e18382a64317482a9ade"
 NETWORK_POLICY = Path("/etc/toothless/browser-network-policy.json")
 NETWORK_POLICY_SHA256 = "0f626085c1bc9121f2bccd32845bd215d1efc55618b885fda5dc5bca3804c873"
 BROWSER_CONTROL_POLICY = Path("/etc/toothless/browser-control-network-policy.json")
@@ -38,6 +53,7 @@ BROWSER_CONTROL_POLICY_SHA256 = "c0f06e09c52a49b12e1f69c9bbd46712708a9d19feb9b16
 VISIBLE_BROWSER_AUTH_ROOT = Path("/run/toothless-browser-authorizations")
 VISIBLE_BROWSER_SOCKET = Path("/run/toothless-desktop/visible-browser.sock")
 AGENT = "toothless-worker"
+AGENT_VM_AUTONOMOUS = "toothless-vm-autonomous"
 AGENT_BROWSER = "toothless-browser"
 AGENT_USER = "toothless-agent"
 AGENT_HOME = "/home/toothless-agent"
@@ -52,8 +68,15 @@ MAX_OUTPUT_BYTES = 1_048_576
 MAX_EVENT_BYTES = 65_536
 MAX_RESULT_BYTES = 48_000
 MAX_EVENT_HEADER_BYTES = 4096
+MAX_CONVERSATION_STREAM_EVENTS = 64
+MAX_CONVERSATION_STREAM_BYTES = 8_000
+MAX_CONVERSATION_ACTIVITY_EVENTS = 16
 BROWSER_TEXT_LIMIT_BYTES = 8192
 AGENT_STEP_LIMIT = 12
+VM_AUTONOMOUS_STEP_LIMIT = 1000
+VM_AUTONOMOUS_MAX_TIMEOUT_SECONDS = 7200
+VM_AUTONOMOUS_DEFAULT_IDLE_SECONDS = 300
+VM_AUTONOMOUS_DEFAULT_STALL_GRACE_SECONDS = 90
 VISIBLE_BROWSER_FAILURE_CATEGORIES = {
     "browser_target_crashed", "browser_context_closed", "browser_startup_failed",
     "browser_runtime_conflict", "navigation_timeout", "browser_session_invalid",
@@ -91,6 +114,11 @@ _visible_auth_file: Path | None = None
 _visible_task_id: str | None = None
 _visible_execution_id: str | None = None
 _config_diagnostics: list[str] = []
+_conversation_stream_enabled = False
+_conversation_stream_events = 0
+_conversation_stream_bytes = 0
+_conversation_activity: dict[str, object] = {}
+_conversation_activity_events = 0
 
 
 def _kill_child(_signum: int, _frame: object) -> None:
@@ -475,7 +503,9 @@ def _diagnostic_entry(event: dict[str, object], sequence: int) -> dict[str, obje
     return entry
 
 
-def _event_diagnostics(raw: bytes, *, execution_id: object = None) -> dict[str, object]:
+def _event_diagnostics(
+    raw: bytes, *, execution_id: object = None, step_limit: int = AGENT_STEP_LIMIT,
+) -> dict[str, object]:
     timeline: list[dict[str, object]] = []
     event_types: list[str] = []
     tools: list[str] = []
@@ -526,7 +556,7 @@ def _event_diagnostics(raw: bytes, *, execution_id: object = None) -> dict[str, 
         "retry_count": retry_count,
         "browser_tool_failure_count": browser_tool_failure_count,
         "step_start_count": step_start_count,
-        "step_limit": AGENT_STEP_LIMIT,
+        "step_limit": step_limit,
         "tools": tools,
         "timeline": timeline,
         "metadata_truncated": truncated,
@@ -701,7 +731,10 @@ def _oversized_event_metadata(line: bytes, sequence: int, execution_id: object) 
     return metadata
 
 
-def _events(raw: bytes, returncode: int, stderr: str, *, execution_id: object = None) -> dict[str, Any]:
+def _events(
+    raw: bytes, returncode: int, stderr: str, *, execution_id: object = None,
+    step_limit: int = AGENT_STEP_LIMIT,
+) -> dict[str, Any]:
     if len(raw) > MAX_OUTPUT_BYTES:
         return {"status": "output_limited", "error": "OpenCode output exceeded the configured limit."}
     text_parts: list[str] = []
@@ -709,7 +742,12 @@ def _events(raw: bytes, returncode: int, stderr: str, *, execution_id: object = 
     tools: list[str] = []
     event_types: list[str] = []
     error_name = ""
+    session_id: str | None = None
     event_count = 0
+    opencode_step_count = 0
+    usage_totals = {"input_tokens": 0, "reasoning_tokens": 0, "output_tokens": 0}
+    usage_fields_seen: set[str] = set()
+    finish_reasons: list[str] = []
     for line in raw.splitlines():
         if not line.strip():
             continue
@@ -736,6 +774,9 @@ def _events(raw: bytes, returncode: int, stderr: str, *, execution_id: object = 
         if not isinstance(event_type, str):
             return {"status": "malformed_output", "error": "OpenCode returned an invalid event."}
         event_count += 1
+        event_session_id = event.get("sessionID", event.get("session_id"))
+        if isinstance(event_session_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", event_session_id):
+            session_id = event_session_id
         event_types.append(event_type if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", event_type) else "other")
         if event_count > 1000:
             return {"status": "output_limited", "error": "OpenCode returned too many events."}
@@ -748,6 +789,27 @@ def _events(raw: bytes, returncode: int, stderr: str, *, execution_id: object = 
             if not isinstance(part_text, str):
                 return {"status": "malformed_output", "error": "OpenCode returned an invalid text event."}
             text_parts.append(part_text)
+        elif event_type == "step_finish":
+            opencode_step_count += 1
+            part = event.get("part")
+            if isinstance(part, dict):
+                part_data = cast(dict[str, object], part)
+                reason = part_data.get("reason")
+                if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", reason):
+                    finish_reasons.append(reason)
+                tokens = part_data.get("tokens")
+                if isinstance(tokens, dict):
+                    token_data = cast(dict[str, object], tokens)
+                    aliases = {
+                        "input_tokens": ("input", "inputTokens"),
+                        "reasoning_tokens": ("reasoning", "reasoningTokens"),
+                        "output_tokens": ("output", "outputTokens"),
+                    }
+                    for target, keys in aliases.items():
+                        amount = next((token_data.get(key) for key in keys if key in token_data), None)
+                        if isinstance(amount, int) and not isinstance(amount, bool) and amount >= 0:
+                            usage_totals[target] += amount
+                            usage_fields_seen.add(target)
         elif event_type == "tool_use":
             part = event.get("part")
             if not isinstance(part, dict):
@@ -786,20 +848,292 @@ def _events(raw: bytes, returncode: int, stderr: str, *, execution_id: object = 
     result = "".join(text_parts)
     if len(result.encode("utf-8")) > MAX_RESULT_BYTES:
         return {"status": "output_limited", "error": "OpenCode answer exceeded the configured limit."}
-    return {
+    result: dict[str, Any] = {
         "status": status,
         "text": result,
         "error": _clean_error(error_text),
         "event_count": event_count,
         "event_types": event_types,
         "tools": tools,
-        "diagnostics": _event_diagnostics(raw, execution_id=execution_id),
+        "diagnostics": _event_diagnostics(raw, execution_id=execution_id, step_limit=step_limit),
     }
+    if session_id is not None:
+        result["session_id"] = session_id
+    result["opencode_step_count"] = opencode_step_count
+    result["provider_response_count"] = None
+    result["finish_reason"] = finish_reasons[-1] if finish_reasons else None
+    result["usage_status"] = "observed" if usage_fields_seen else "not_captured"
+    result.update({key: usage_totals[key] for key in usage_fields_seen})
+    return result
 
 
-def _partial_event_metadata(raw: bytes, execution_id: object = None) -> dict[str, object]:
+def _emit_conversation_status(kind: str) -> None:
+    """Publish one fixed lifecycle marker through the same bounded event channel."""
+    global _conversation_stream_events, _conversation_stream_bytes
+    if (kind != "opencode_started" or not _conversation_stream_enabled
+            or _conversation_stream_events >= MAX_CONVERSATION_STREAM_EVENTS - MAX_CONVERSATION_ACTIVITY_EVENTS
+            or _conversation_stream_bytes >= MAX_CONVERSATION_STREAM_BYTES):
+        return
+    encoded = json.dumps({
+        "toothless_event": {"type": kind, "guest_emitted_at_ms": time.time_ns() // 1_000_000},
+    }, separators=(",", ":"))
+    byte_count = len(encoded.encode("utf-8"))
+    if byte_count > MAX_CONVERSATION_STREAM_BYTES - _conversation_stream_bytes:
+        return
+    sys.stdout.write(encoded + "\n")
+    sys.stdout.flush()
+    _conversation_stream_bytes += byte_count
+    _conversation_stream_events += 1
+
+
+def _emit_conversation_event(line: bytes) -> None:
+    """Publish only bounded assistant text/tool lifecycle, never tool arguments or outputs."""
+    global _conversation_activity_events, _conversation_stream_events, _conversation_stream_bytes
+    if not _conversation_stream_enabled or len(line) > MAX_EVENT_BYTES:
+        return
+    try:
+        value: object = json.loads(line)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(value, dict):
+        return
+    event = cast(dict[str, object], value)
+    kind = event.get("type")
+    if not isinstance(kind, str):
+        return
+    _observe_conversation_activity(event)
+    if _conversation_stream_bytes >= MAX_CONVERSATION_STREAM_BYTES:
+        return
+    payload: dict[str, object] | None = None
+    if kind == "text" and isinstance(event.get("part"), dict):
+        text = cast(dict[str, object], event["part"]).get("text")
+        if isinstance(text, str) and text.strip():
+            text = text[:1200]
+            payload = {"type": "assistant_delta", "text": text}
+    elif kind == "tool_use" and isinstance(event.get("part"), dict):
+        part = cast(dict[str, object], event["part"])
+        tool = part.get("tool")
+        state = part.get("state")
+        status = cast(dict[str, object], state).get("status") if isinstance(state, dict) else None
+        if isinstance(tool, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", tool) and status in {"pending", "running", "completed", "error"}:
+            payload = {"type": "tool", "tool_name": tool, "status": status}
+    elif kind == "step_start":
+        payload = {"type": "progress", "status": "working"}
+    elif kind == "reasoning":
+        payload = {"type": "activity", "status": "thinking"}
+    elif kind == "step_finish":
+        payload = {"type": "activity", "status": "thinking"}
+    elif kind == "session.status":
+        status_data = event.get("status")
+        status_type = cast(dict[str, object], status_data).get("type") if isinstance(status_data, dict) else None
+        if status_type in {"busy", "idle", "retry"}:
+            payload = {"type": "activity", "status": "retrying" if status_type == "retry" else "thinking" if status_type == "busy" else "session_idle"}
+            if status_type == "retry":
+                attempt = cast(dict[str, object], status_data).get("attempt")
+                if isinstance(attempt, int) and not isinstance(attempt, bool) and 0 <= attempt <= 1000:
+                    payload["retry_attempt"] = attempt
+    elif kind == "retry":
+        payload = {"type": "activity", "status": "retrying"}
+        attempt = event.get("attempt", event.get("retry_count", event.get("retryCount")))
+        if isinstance(attempt, int) and not isinstance(attempt, bool) and 0 <= attempt <= 1000:
+            payload["retry_attempt"] = attempt
+    elif kind == "error":
+        error = event.get("error")
+        message = cast(dict[str, object], error).get("message") if isinstance(error, dict) else None
+        payload = {"type": "error", "error_category": _safe_error_category(message)}
+    if payload is None:
+        return
+    session_id = event.get("sessionID", event.get("session_id"))
+    if isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+        payload["session_id"] = session_id
+    payload["guest_emitted_at_ms"] = time.time_ns() // 1_000_000
+    encoded_line = json.dumps({"toothless_event": payload}, separators=(",", ":"), ensure_ascii=False)
+    remaining = MAX_CONVERSATION_STREAM_BYTES - _conversation_stream_bytes
+    is_activity = payload.get("type") == "activity"
+    regular_limit = MAX_CONVERSATION_STREAM_EVENTS - MAX_CONVERSATION_ACTIVITY_EVENTS
+    if ((_conversation_stream_events >= MAX_CONVERSATION_STREAM_EVENTS) or
+            (not is_activity and _conversation_stream_events >= regular_limit) or
+            (is_activity and _conversation_activity_events >= MAX_CONVERSATION_ACTIVITY_EVENTS) or
+            len(encoded_line.encode("utf-8")) > remaining):
+        return
+    sys.stdout.write(encoded_line + "\n")
+    sys.stdout.flush()
+    _conversation_stream_bytes += len(encoded_line.encode("utf-8"))
+    _conversation_stream_events += 1
+    if is_activity:
+        _conversation_activity_events += 1
+
+
+def _observe_conversation_activity(event: dict[str, object], *, now: float | None = None) -> None:
+    """Track native event timestamps and execution state, never retaining reasoning or arguments."""
+    global _conversation_activity
+    observed = time.monotonic() if now is None else now
+    state = _conversation_activity
+    state["last_process_heartbeat"] = observed
+    kind = event.get("type")
+    session_id = event.get("sessionID", event.get("session_id"))
+    if isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+        state["session_id"] = session_id
+    if kind in {"step_start", "reasoning", "text", "step_finish"}:
+        state["last_meaningful_activity"] = observed
+        state["phase"] = "generating" if kind in {"reasoning", "text"} else "thinking"
+        state["session_status"] = "busy"
+        state["idle_observed_at"] = None
+        return
+    if kind in {"session.created", "session_created"}:
+        state["last_meaningful_activity"] = observed
+        state["phase"] = "starting"
+        state["session_status"] = "busy"
+        state["idle_observed_at"] = None
+        return
+    if kind == "retry":
+        state["phase"] = "retrying"
+        state["last_meaningful_activity"] = observed
+        attempt = event.get("attempt", event.get("retry_count", event.get("retryCount")))
+        state["retry_attempt"] = attempt if type(attempt) is int and 0 <= attempt <= 1000 else None
+        retry_until = event.get("next")
+        if isinstance(retry_until, (int, float)) and not isinstance(retry_until, bool):
+            if retry_until >= 1_000_000_000_000:
+                retry_until /= 1000
+            state["retry_until"] = retry_until
+        state["session_status"] = "retry"
+        state["idle_observed_at"] = None
+        return
+    if kind == "tool_use" and isinstance(event.get("part"), dict):
+        part = cast(dict[str, object], event["part"])
+        tool = part.get("tool")
+        raw_tool_state = part.get("state")
+        tool_state = cast(dict[str, object], raw_tool_state) if isinstance(raw_tool_state, dict) else {}
+        status = tool_state.get("status")
+        if not isinstance(tool, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", tool):
+            return
+        if status in {"pending", "running"}:
+            if state.get("active_tool") != tool:
+                state["active_tool_started_at"] = observed
+            state["active_tool"] = tool
+            state["phase"] = "executing_tool"
+            state["last_tool_activity"] = observed
+            state["last_meaningful_activity"] = observed
+            state["session_status"] = "busy"
+            state["idle_observed_at"] = None
+        elif status in {"completed", "error"}:
+            state["active_tool"] = None
+            state["active_tool_started_at"] = None
+            state["phase"] = "thinking"
+            state["last_tool_activity"] = observed
+            state["last_meaningful_activity"] = observed
+            state["session_status"] = "busy"
+            state["idle_observed_at"] = None
+        return
+    if kind in {"session.status", "session.idle"}:
+        if kind == "session.idle":
+            status_type = "idle"
+            status_data: dict[str, object] = {}
+        elif isinstance(event.get("status"), dict):
+            status_data = cast(dict[str, object], event["status"])
+            status_type = status_data.get("type")
+        else:
+            return
+        if status_type == "retry":
+            state["phase"] = "retrying"
+            state["last_meaningful_activity"] = observed
+            state["retry_attempt"] = status_data.get("attempt") if type(status_data.get("attempt")) is int else None
+            retry_until = status_data.get("next")
+            if isinstance(retry_until, (int, float)) and not isinstance(retry_until, bool) and retry_until >= 1_000_000_000_000:
+                retry_until = retry_until / 1000
+            state["retry_until"] = retry_until
+            state["session_status"] = "retry"
+            state["idle_observed_at"] = None
+        elif status_type in {"busy", "idle"}:
+            state["session_status"] = status_type
+            if status_type == "idle" and state.get("idle_observed_at") is None:
+                state["idle_observed_at"] = observed
+            elif status_type == "busy":
+                state["idle_observed_at"] = None
+
+
+def _conversation_activity_status(
+    now: float, *, idle_timeout_seconds: int, stall_grace_seconds: int,
+) -> tuple[dict[str, object], bool]:
+    """Return safe monitor status and terminate only an explicitly idle session after grace."""
+    state = _conversation_activity
+    started = cast(float, state.get("started_at", now))
+    last_activity = cast(float, state.get("last_meaningful_activity", started))
+    heartbeat = cast(float, state.get("last_process_heartbeat", started))
+    subprocess_progress = state.get("last_subprocess_progress")
+    tool = state.get("active_tool")
+    tool_started = state.get("active_tool_started_at")
+    retry_until = state.get("retry_until")
+    idle_at = state.get("idle_observed_at")
+    session_status = state.get("session_status")
+    activity_age = max(0, int(now - last_activity))
+    elapsed = max(0, int(now - started))
+    confirmed_stall = False
+    if isinstance(tool, str):
+        status = "waiting_for_subprocess" if isinstance(tool_started, (int, float)) and now - tool_started >= 30 else "executing_tool"
+    elif session_status == "retry" and isinstance(retry_until, (int, float)) and retry_until > time.time():
+        status = "retrying"
+    elif activity_age < idle_timeout_seconds:
+        status = str(state.get("phase", "starting"))
+    elif session_status == "idle":
+        status = "potentially_stalled"
+        confirmed_stall = isinstance(idle_at, (int, float)) and now - idle_at >= stall_grace_seconds
+    else:
+        status = "monitoring_unavailable"
+    payload: dict[str, object] = {
+        "type": "activity", "status": status, "monitoring": "available" if session_status is not None else "unavailable",
+        "elapsed_seconds": elapsed, "last_activity_age_seconds": activity_age,
+        "process_heartbeat_age_seconds": max(0, int(now - heartbeat)),
+    }
+    if isinstance(tool, str):
+        payload["tool_name"] = tool
+        if isinstance(tool_started, (int, float)):
+            payload["active_tool_age_seconds"] = max(0, int(now - tool_started))
+    last_tool = state.get("last_tool_activity")
+    if isinstance(last_tool, (int, float)):
+        payload["last_tool_activity_age_seconds"] = max(0, int(now - last_tool))
+    if isinstance(subprocess_progress, (int, float)):
+        payload["last_subprocess_progress_age_seconds"] = max(0, int(now - subprocess_progress))
+    attempt = state.get("retry_attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool):
+        payload["retry_attempt"] = attempt
+    session_id = state.get("session_id")
+    if isinstance(session_id, str):
+        payload["session_id"] = session_id
+    return payload, confirmed_stall
+
+
+def _emit_conversation_activity(payload: dict[str, object]) -> None:
+    """Emit coalesced activity only on state change or bounded 5-minute refresh."""
+    global _conversation_activity_events, _conversation_stream_events, _conversation_stream_bytes
+    if not _conversation_stream_enabled or _conversation_activity_events >= MAX_CONVERSATION_ACTIVITY_EVENTS:
+        return
+    now = time.monotonic()
+    status = payload.get("status")
+    previous = _conversation_activity.get("last_reported_status")
+    reported_at = _conversation_activity.get("last_reported_at")
+    if status == previous and isinstance(reported_at, (int, float)) and now - reported_at < 300:
+        return
+    payload = dict(payload, guest_emitted_at_ms=time.time_ns() // 1_000_000)
+    encoded = json.dumps({"toothless_event": payload}, separators=(",", ":"), ensure_ascii=False)
+    size = len(encoded.encode("utf-8"))
+    if (_conversation_stream_events >= MAX_CONVERSATION_STREAM_EVENTS
+            or _conversation_stream_bytes + size > MAX_CONVERSATION_STREAM_BYTES):
+        return
+    sys.stdout.write(encoded + "\n")
+    sys.stdout.flush()
+    _conversation_stream_events += 1
+    _conversation_stream_bytes += size
+    _conversation_activity_events += 1
+    _conversation_activity["last_reported_status"] = status
+    _conversation_activity["last_reported_at"] = now
+
+
+def _partial_event_metadata(
+    raw: bytes, execution_id: object = None, *, step_limit: int = AGENT_STEP_LIMIT,
+) -> dict[str, object]:
     """Keep bounded structural diagnostics and identify a capped oversized line without parsing its body."""
-    diagnostics = _event_diagnostics(raw)
+    diagnostics = _event_diagnostics(raw, step_limit=step_limit)
     if len(raw) > MAX_OUTPUT_BYTES:
         event_count = diagnostics.get("event_count", 0)
         for line in raw.splitlines()[:1000]:
@@ -817,11 +1151,63 @@ def _partial_event_metadata(raw: bytes, execution_id: object = None) -> dict[str
     return diagnostics
 
 
+def _partial_assistant_output(raw: bytes) -> str | None:
+    """Recover bounded native assistant text from an interrupted OpenCode event stream."""
+    pieces: list[str] = []
+    total_bytes = 0
+    for line in raw.splitlines():
+        if not line.strip() or len(line) > MAX_EVENT_BYTES:
+            continue
+        try:
+            event: object = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "text":
+            continue
+        part = event.get("part")
+        text = part.get("text") if isinstance(part, dict) else None
+        if not isinstance(text, str) or not text:
+            continue
+        bounded: list[str] = []
+        for character in text:
+            if ord(character) < 32 and character not in "\n\t":
+                continue
+            size = len(character.encode("utf-8"))
+            if total_bytes + size > MAX_RESULT_BYTES:
+                break
+            bounded.append(character)
+            total_bytes += size
+        if bounded:
+            pieces.append("".join(bounded))
+        if total_bytes >= MAX_RESULT_BYTES:
+            break
+    result = "".join(pieces).strip()
+    return result or None
+
+
 def _agent_command(arguments: list[str], env: dict[str, str]) -> list[str]:
     return [
         "/usr/sbin/runuser", "-u", AGENT_USER, "--", "/usr/bin/env",
         *(f"{key}={value}" for key, value in env.items()), OPENCODE, *arguments,
     ]
+
+
+def _same_ordered_policies(actual: object, expected: list[dict[str, str]]) -> bool:
+    """Compare exact policy rules while allowing harmless cross-action normalization."""
+    if not isinstance(actual, list):
+        return False
+    actual_by_action: dict[str, list[tuple[str, str]]] = {}
+    for raw in actual:
+        if not isinstance(raw, dict) or set(raw) != {"action", "resource", "effect"}:
+            return False
+        action, resource, effect = (raw.get(key) for key in ("action", "resource", "effect"))
+        if not all(isinstance(value, str) for value in (action, resource, effect)):
+            return False
+        actual_by_action.setdefault(cast(str, action), []).append((cast(str, resource), cast(str, effect)))
+    expected_by_action: dict[str, list[tuple[str, str]]] = {}
+    for rule in expected:
+        expected_by_action.setdefault(rule["action"], []).append((rule["resource"], rule["effect"]))
+    return actual_by_action == expected_by_action
 
 
 def _run_probe(command: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
@@ -855,14 +1241,32 @@ def _run_probe(command: list[str], timeout: float) -> subprocess.CompletedProces
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def _verify_effective_config(env: dict[str, str], *, browser: bool = False) -> bool:
-    config_path = CONFIG_BROWSER if browser else CONFIG
-    agent_name = AGENT_BROWSER if browser else AGENT
+def _verify_effective_config(
+    env: dict[str, str], *, browser: bool = False, autonomous: bool = False, vm_autonomous: bool = False,
+    vm_timeout_seconds: int = VM_AUTONOMOUS_MAX_TIMEOUT_SECONDS,
+    metadata: dict[str, object] | None = None,
+) -> bool:
+    config_path = CONFIG_BROWSER if browser else CONFIG_AUTONOMOUS if autonomous else CONFIG
+    agent_name = AGENT_BROWSER if browser else "toothless-autonomous" if autonomous else AGENT_VM_AUTONOMOUS if vm_autonomous else AGENT
     _config_diagnostics.clear()
+    expected_env = {
+        "HOME": AGENT_HOME,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "XDG_CONFIG_HOME": CONFIG_HOME,
+        "XDG_DATA_HOME": f"{AGENT_HOME}/.local/share",
+        "XDG_STATE_HOME": f"{AGENT_HOME}/.local/state",
+        "XDG_CACHE_HOME": f"{AGENT_HOME}/.cache",
+        "OPENCODE_CONFIG": str(config_path),
+    }
+    if env != expected_env:
+        _config_diagnostics.append("opencode_environment_mismatch")
+        return False
     try:
         version_result = _run_probe(_agent_command(["--version"], env), 8)
         version = (version_result.stdout + version_result.stderr).decode("utf-8", errors="strict")
-        if not re.search(r"(^|[^0-9])2[.]3[.]0([^0-9]|$)", version):
+        version_match = re.search(r"(^|[^0-9])(2[.]3[.]0)([^0-9]|$)", version)
+        if not version_match:
             detail = re.sub(r"(?i)(api[_-]?key|token|authorization)(\s*[:=]\s*)\S+", r"\1\2[redacted]", " ".join(version.split()))
             _config_diagnostics.append("version_probe:" + (detail[:120] or "empty"))
             return False
@@ -941,7 +1345,21 @@ def _verify_effective_config(env: dict[str, str], *, browser: bool = False) -> b
     if browser and permissions != [{"action": "*", "resource": "*", "effect": "deny"}]:
         _config_diagnostics.append("browser_global_tool_policy_not_deny_all")
         return False
-    if not browser and not _tool_policy_is_safe(permissions):
+    autonomous_tools = [
+        "toothless_autonomous_tools_list_files", "toothless_autonomous_tools_read_file",
+        "toothless_autonomous_tools_write_file", "toothless_autonomous_tools_edit_file",
+        "toothless_autonomous_tools_run_command",
+    ]
+    expected_autonomous_permissions = [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+        {"action": "mcp.use", "resource": "toothless_autonomous_tools", "effect": "allow"},
+        *({"action": name, "resource": "*", "effect": "allow"} for name in autonomous_tools),
+    ]
+    if autonomous and permissions != expected_autonomous_permissions:
+        _config_diagnostics.append("autonomous_global_tool_policy_mismatch")
+        return False
+    if not browser and not autonomous and not _tool_policy_is_safe(permissions):
         shape = _permission_summary(permissions)
         _config_diagnostics.append("global_tool_policy_not_effective:" + shape)
         return False
@@ -959,7 +1377,18 @@ def _verify_effective_config(env: dict[str, str], *, browser: bool = False) -> b
                 "timeout": {"startup": 20_000, "catalog": 20_000, "execution": 20_000},
             }
         }
-    } if browser else {}
+    } if browser else {
+        "servers": {
+            "toothless_autonomous_tools": {
+                "type": "local",
+                "command": ["/usr/bin/python3", "/usr/local/libexec/toothless/autonomous-tool-mcp"],
+                "cwd": WORKSPACE,
+                "disabled": False,
+                "codemode": False,
+                "timeout": {"startup": 10_000, "catalog": 10_000, "execution": 130_000},
+            }
+        }
+    } if autonomous else {}
     if (
         not _approved_model(model_config)
         or (small_model is not None and not _approved_model(small_model))
@@ -1010,9 +1439,23 @@ def _verify_effective_config(env: dict[str, str], *, browser: bool = False) -> b
         _config_diagnostics.append("worker_agent_missing")
         return False
     agent = cast(dict[str, object], agent_raw)
+    expected_steps = VM_AUTONOMOUS_STEP_LIMIT if vm_autonomous else AGENT_STEP_LIMIT
+    if agent.get("mode") != "primary" or agent.get("steps") != expected_steps:
+        _config_diagnostics.append("agent_runtime_limits_mismatch")
+        return False
     if not _approved_model(agent.get("model")):
         _config_diagnostics.append("agent_model_mismatch")
         return False
+    if not browser and not autonomous:
+        providers_raw = config.get("providers", config.get("provider"))
+        providers = cast(dict[str, object], providers_raw) if isinstance(providers_raw, dict) else {}
+        go_raw = providers.get("opencode-go")
+        go = cast(dict[str, object], go_raw) if isinstance(go_raw, dict) else {}
+        options_raw = go.get("settings")
+        options = cast(dict[str, object], options_raw) if isinstance(options_raw, dict) else {}
+        if options != {"timeout": 7200000, "headerTimeout": 7200000, "chunkTimeout": 7200000}:
+            _config_diagnostics.append("provider_request_deadline_mismatch")
+            return False
     agent_permissions = agent.get("permissions", agent.get("permission"))
     if browser:
         expected_browser_permissions = [
@@ -1029,6 +1472,14 @@ def _verify_effective_config(env: dict[str, str], *, browser: bool = False) -> b
         if permissions != [{"action": "*", "resource": "*", "effect": "deny"}]:
             _config_diagnostics.append("browser_global_tool_policy_not_deny_all")
             return False
+    elif autonomous:
+        expected_autonomous_agent_permissions = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            *({"action": name, "resource": "*", "effect": "allow"} for name in autonomous_tools),
+        ]
+        if agent_permissions != expected_autonomous_agent_permissions:
+            _config_diagnostics.append("autonomous_agent_tool_policy_mismatch")
+            return False
     elif not _tool_policy_is_safe(agent_permissions):
         _config_diagnostics.append("agent_tool_policy_not_effective:" + _permission_summary(agent_permissions))
         return False
@@ -1037,13 +1488,23 @@ def _verify_effective_config(env: dict[str, str], *, browser: bool = False) -> b
         {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
         {"action": "mcp.use", "resource": "*", "effect": "deny"},
         *([{"action": "mcp.use", "resource": "toothless_browser", "effect": "allow"}] if browser else []),
+        *([{"action": "mcp.use", "resource": "toothless_autonomous_tools", "effect": "allow"}] if autonomous else []),
         {"action": "plugin.use", "resource": "*", "effect": "deny"},
         {"action": "skill.use", "resource": "*", "effect": "deny"},
-        {"action": "tool.use", "resource": "subagent:*", "effect": "deny"},
+        *([] if autonomous else [{"action": "tool.use", "resource": "subagent:*", "effect": "deny"}]),
     ]
-    if config.get("policies") != expected_policies:
+    if not _same_ordered_policies(config.get("policies"), expected_policies):
         _config_diagnostics.append("provider_or_extension_policy_mismatch")
         return False
+    if metadata is not None:
+        effective_model = config.get("model")
+        metadata["opencode_version"] = version_match.group(2)
+        metadata["effective_model"] = MODEL if _approved_model(effective_model) else "unavailable"
+        metadata["active_profile"] = "autonomous" if autonomous else "browser" if browser else "workspace"
+        if vm_autonomous:
+            metadata["active_profile"] = "vm-autonomous"
+        metadata["timeout_seconds"] = vm_timeout_seconds if vm_autonomous else TIMEOUT_SECONDS
+        metadata["max_steps"] = expected_steps
     return True
 
 
@@ -1357,7 +1818,231 @@ def _approved_model(value: object) -> bool:
     return False
 
 
-def _readiness_report() -> dict[str, str]:
+def _approved_title_model(value: object) -> bool:
+    if value == TITLE_MODEL:
+        return True
+    if isinstance(value, dict):
+        model = cast(dict[str, object], value)
+        return model.get("providerID") == "opencode-go" and model.get("model") == "glm-5.3-flash"
+    return False
+
+
+def _title_config_ready(env: dict[str, str], *, metadata: dict[str, object] | None = None) -> bool:
+    """Validate the isolated title-only config; its effective agent has every tool denied."""
+    _config_diagnostics.clear()
+
+    def fail(reason: str) -> bool:
+        _config_diagnostics.append("title_" + reason)
+        return False
+
+    try:
+        raw = TITLE_CONFIG.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != TITLE_CONFIG_SHA256:
+            return fail("config_hash_mismatch")
+        result = _run_probe(_agent_command(["debug", "config", "--standalone"], env), 15)
+        if result.returncode != 0 or len(result.stdout) > 128_000:
+            return fail("debug_config_failed")
+        value: object = json.loads(result.stdout.decode("utf-8"))
+        if isinstance(value, list):
+            raw_sources = cast(list[object], value)
+            sources: list[dict[str, object]] = []
+            for source in raw_sources:
+                if not isinstance(source, dict):
+                    return fail("invalid_source")
+                sources.append(cast(dict[str, object], source))
+            matches: list[dict[str, object]] = []
+            for item in sources:
+                path = item.get("path")
+                info = item.get("info")
+                if path == str(TITLE_CONFIG) and isinstance(info, dict):
+                    matches.append(item)
+                elif path == f"{CONFIG_HOME}/opencode" and info is None:
+                    continue
+                elif (path is None and isinstance(info, dict)
+                      and set(cast(dict[str, object], info)) == {"providers"}):
+                    continue
+                else:
+                    return fail("unexpected_config_source")
+            if len(matches) != 1 or not isinstance(matches[0].get("info"), dict):
+                return fail("title_config_source_missing")
+            value = matches[0]["info"]
+        if not isinstance(value, dict):
+            return fail("effective_config_invalid")
+        config = cast(dict[str, object], value)
+        agents = config.get("agents")
+        permissions = config.get("permissions", config.get("permission"))
+        policies = config.get("policies")
+        expected_policies = [
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+            {"action": "mcp.use", "resource": "*", "effect": "deny"},
+            {"action": "plugin.use", "resource": "*", "effect": "deny"},
+            {"action": "skill.use", "resource": "*", "effect": "deny"},
+            {"action": "tool.use", "resource": "*", "effect": "deny"},
+        ]
+        mismatches: list[str] = []
+        if not _approved_title_model(config.get("model")):
+            mismatches.append("model")
+        if config.get("update") != "disable":
+            mismatches.append("update")
+        if config.get("plugin", config.get("plugins")) != []:
+            mismatches.append("plugins")
+        if config.get("mcp") != {}:
+            mismatches.append("mcp")
+        if permissions != [{"action": "*", "resource": "*", "effect": "deny"}]:
+            mismatches.append("permissions")
+        if policies != expected_policies:
+            mismatches.append("policies")
+        providers_raw = config.get("providers")
+        providers = cast(dict[str, object], providers_raw) if isinstance(providers_raw, dict) else {}
+        opencode_raw = providers.get("opencode-go")
+        opencode_go = cast(dict[str, object], opencode_raw) if isinstance(opencode_raw, dict) else {}
+        models_raw = opencode_go.get("models")
+        models = cast(dict[str, object], models_raw) if isinstance(models_raw, dict) else {}
+        flash_raw = models.get("glm-5.3-flash")
+        flash = cast(dict[str, object], flash_raw) if isinstance(flash_raw, dict) else {}
+        compatibility = flash.get("compatibility")
+        variants_raw = flash.get("variants")
+        variants = cast(list[object], variants_raw) if isinstance(variants_raw, list) else []
+        if (compatibility != {"maxTokensField": "max_completion_tokens"}
+                or len(variants) != 1
+                or not isinstance(variants[0], dict)
+                or variants[0] != {
+                    "id": "toothless-title-256",
+                    "settings": {"reasoningEffort": "low"},
+                    "body": {"max_completion_tokens": TITLE_OUTPUT_TOKEN_LIMIT},
+                }):
+            mismatches.append("output_token_limit")
+        if not isinstance(agents, dict):
+            mismatches.append("agents")
+        if mismatches:
+            return fail("global_policy_mismatch_" + "_".join(mismatches))
+        agent = cast(dict[str, object], agents).get("toothless-title")
+        if not isinstance(agent, dict):
+            return fail("title_agent_missing")
+        title_agent = cast(dict[str, object], agent)
+        agent_mismatches: list[str] = []
+        if title_agent.get("mode") != "primary":
+            agent_mismatches.append("mode")
+        if title_agent.get("steps") != 1:
+            agent_mismatches.append("steps")
+        if not _approved_title_model(title_agent.get("model")):
+            agent_mismatches.append("model")
+        if title_agent.get("permissions", title_agent.get("permission")) != [
+            {"action": "*", "resource": "*", "effect": "deny"}
+        ]:
+            agent_mismatches.append("permissions")
+        if agent_mismatches:
+            return fail("agent_policy_mismatch_" + "_".join(agent_mismatches))
+        if metadata is not None:
+            metadata.update({
+                "effective_title_model": TITLE_MODEL,
+                "title_profile": "tool_free",
+                "title_reasoning_effort": "low",
+                "title_completion_token_limit": TITLE_OUTPUT_TOKEN_LIMIT,
+                "title_input_character_limit": TITLE_INPUT_CHAR_LIMIT,
+                "title_max_steps": 1,
+            })
+        return True
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return fail("verification_error")
+
+
+def _run_title_request(request: dict[str, object]) -> int:
+    first_message = request.get("first_message")
+    if (set(request) != {"mode", "model", "first_message"}
+            or request.get("mode") != "conversation_title" or request.get("model") != TITLE_MODEL
+            or not isinstance(first_message, str) or not first_message.strip() or len(first_message) > TITLE_INPUT_CHAR_LIMIT):
+        return _emit({"status": "failed", "error": "Invalid conversation-title request."})
+    env = {
+        "HOME": AGENT_HOME, "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+        "XDG_CONFIG_HOME": CONFIG_HOME, "XDG_DATA_HOME": f"{AGENT_HOME}/.local/share",
+        "XDG_STATE_HOME": f"{AGENT_HOME}/.local/state", "XDG_CACHE_HOME": f"{AGENT_HOME}/.cache",
+        "OPENCODE_CONFIG": str(TITLE_CONFIG),
+    }
+    try:
+        if not _has_active_opencode_go_credential() or not _title_config_ready(env):
+            return _emit({"status": "unavailable", "error": "OpenCode title profile is not ready."})
+        prompt = "Create a 3–6 word chat title. Return only the title.\n\n" + first_message
+        command = ["/usr/sbin/runuser", "-u", AGENT_USER, "--", "/usr/bin/env",
+                   *[f"{key}={value}" for key, value in env.items()], OPENCODE, "run", "--standalone",
+                   "--archived", "--format", "json", "--agent", "toothless-title", "--model", TITLE_MODEL_RUN, prompt]
+        with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+            child = subprocess.Popen(
+                command, cwd=WORKSPACE,
+                env={"PATH": "/usr/sbin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+                stdin=subprocess.DEVNULL, stdout=stdout_file, stderr=stderr_file, start_new_session=True,
+            )
+            deadline = time.monotonic() + 18
+            failure: str | None = None
+            stdout_offset = 0
+            partial_line = b""
+            first_step_finished = False
+            first_response_end: int | None = None
+            while child.poll() is None:
+                if time.monotonic() >= deadline:
+                    failure = "timed_out"
+                    break
+                if os.fstat(stdout_file.fileno()).st_size > 65_536 or os.fstat(stderr_file.fileno()).st_size > 4096:
+                    failure = "output_limited"
+                    break
+                chunk = os.pread(stdout_file.fileno(), 65_537, stdout_offset)
+                stdout_offset += len(chunk)
+                partial_line += chunk
+                while b"\n" in partial_line:
+                    line, partial_line = partial_line.split(b"\n", 1)
+                    try:
+                        event: object = json.loads(line)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    event_type = event.get("type")
+                    if event_type == "tool_use":
+                        failure = "unexpected_tool_event"
+                        break
+                    if event_type == "error":
+                        failure = "provider_error"
+                        break
+                    if event_type == "step_finish":
+                        first_step_finished = True
+                        first_response_end = stdout_offset - len(partial_line)
+                        break
+                if failure is not None or first_step_finished:
+                    break
+                time.sleep(0.05)
+            if failure is not None or first_step_finished:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    child.wait(timeout=1)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    if child.poll() is None:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait()
+                if failure is not None:
+                    return _emit({"status": failure, "error": "OpenCode title request stopped at its first tool/error event or exceeded its fixed limit."})
+                if first_response_end is not None:
+                    os.ftruncate(stdout_file.fileno(), first_response_end)
+            returncode = child.wait()
+            raw_stdout = os.pread(stdout_file.fileno(), 65_537, 0)
+            raw_stderr = os.pread(stderr_file.fileno(), 4097, 0)
+        if len(raw_stdout) > 65_536 or len(raw_stderr) > 4096:
+            return _emit({"status": "output_limited", "error": "OpenCode title response exceeded its output limit."})
+        parsed = _events(raw_stdout, 0 if first_step_finished else returncode, raw_stderr.decode("utf-8", "replace"))
+        text = parsed.get("text")
+        metadata = {key: parsed[key] for key in (
+            "input_tokens", "reasoning_tokens", "output_tokens", "opencode_step_count",
+            "provider_response_count", "finish_reason", "usage_status",
+        ) if key in parsed}
+        if (parsed.get("status") != "succeeded" or parsed.get("tools") or not isinstance(text, str)
+                or parsed.get("finish_reason") == "length"):
+            return _emit({"status": "failed", "error": "OpenCode did not return a tool-free title.", **metadata})
+        return _emit({"status": "succeeded", "model": TITLE_MODEL, "title": text[:256], **metadata})
+    except (OSError, ValueError):
+        return _emit({"status": "failed", "error": "OpenCode title generation failed safely."})
+
+
+def _readiness_report() -> dict[str, object]:
     """Return sanitized runtime readiness without reading credential values."""
     env = {
         "HOME": AGENT_HOME, "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
@@ -1388,31 +2073,164 @@ def _readiness_report() -> dict[str, str]:
             dns = "ready"
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    workspace = _verify_effective_config(env, browser=False)
+    runtime_metadata: dict[str, object] = {}
+    workspace = _verify_effective_config(env, browser=False, metadata=runtime_metadata)
+    vm_autonomous_env = env
+    vm_autonomous_metadata: dict[str, object] = {}
+    vm_autonomous = _verify_effective_config(
+        vm_autonomous_env, vm_autonomous=True,
+        vm_timeout_seconds=VM_AUTONOMOUS_MAX_TIMEOUT_SECONDS, metadata=vm_autonomous_metadata,
+    )
     browser_env = dict(env, OPENCODE_CONFIG=str(CONFIG_BROWSER))
     browser = _verify_effective_config(browser_env, browser=True)
+    autonomous_profile, autonomous_security = _autonomous_readiness(env)
     return {
         "execution_agent": "ready" if helper_ready else "unavailable",
         "guest_dns": dns,
         "opencode_auth": "ready" if _has_active_opencode_go_credential() else "unavailable",
         "workspace_profile": "ready" if workspace else "unavailable",
+        "vm_autonomous_profile": "ready" if vm_autonomous else "unavailable",
         "browser_profile": "ready" if browser else "unavailable",
+        "autonomous_profile": autonomous_profile,
+        "autonomous_security": autonomous_security,
+        "runtime_metadata": runtime_metadata if workspace else {},
+        "vm_autonomous_metadata": vm_autonomous_metadata if vm_autonomous else {},
+        # Do not run an additional title-profile probe in the hot readiness path.
+        # Title configuration is reported from its own verified attempt/profile path.
+        "title_metadata": {},
     }
 
 
+def _autonomous_readiness(env: dict[str, str]) -> tuple[str, str]:
+    files = (
+        (CONFIG_AUTONOMOUS, CONFIG_AUTONOMOUS_SHA256, 0o644),
+        (Path("/usr/local/libexec/toothless/autonomous-tool-broker"), AUTONOMOUS_BROKER_SHA256, 0o755),
+        (Path("/usr/local/libexec/toothless/autonomous-tool-worker"), AUTONOMOUS_WORKER_SHA256, 0o755),
+        (Path("/usr/local/libexec/toothless/autonomous-tool-mcp"), AUTONOMOUS_MCP_SHA256, 0o755),
+        (Path("/usr/local/libexec/toothless/verify-autonomous-profile"), AUTONOMOUS_VERIFIER_SHA256, 0o755),
+        (Path("/etc/systemd/system/toothless-autonomous-tool-broker.service"), AUTONOMOUS_SERVICE_SHA256, 0o644),
+        (Path("/etc/systemd/system/toothless-autonomous-tool-broker.socket"), AUTONOMOUS_SOCKET_SHA256, 0o644),
+        (Path("/etc/tmpfiles.d/toothless-autonomous-tool-broker.conf"), AUTONOMOUS_TMPFILES_SHA256, 0o644),
+    )
+    try:
+        autonomous_user = pwd.getpwnam("toothless-autonomous")
+        autonomous_group = grp.getgrnam("toothless-autonomous")
+        orchestrator_group = grp.getgrnam("toothless-agent")
+        if (autonomous_user.pw_gid != autonomous_group.gr_gid or autonomous_user.pw_dir != "/nonexistent"
+                or autonomous_user.pw_shell != "/usr/sbin/nologin"
+                or os.getgrouplist("toothless-autonomous", autonomous_user.pw_gid) != [autonomous_group.gr_gid]):
+            return "unavailable", "unverified"
+        runtime_directory = Path("/run/toothless-autonomous-tool").lstat()
+        if (not stat.S_ISDIR(runtime_directory.st_mode) or runtime_directory.st_uid != 0
+                or runtime_directory.st_gid != orchestrator_group.gr_gid
+                or stat.S_IMODE(runtime_directory.st_mode) != 0o750):
+            return "unavailable", "unverified"
+        for path, expected, mode in files:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != mode
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                return "unavailable", "unverified"
+        if not _verify_effective_config(dict(env, OPENCODE_CONFIG=str(CONFIG_AUTONOMOUS)), autonomous=True):
+            return "unavailable", "unverified"
+        active = subprocess.run(
+            ["/usr/bin/systemctl", "is-active", "--quiet", "toothless-autonomous-tool-broker.socket"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=3, check=False,
+        )
+        if active.returncode != 0:
+            return "unavailable", "unverified"
+        attestation_path = Path("/etc/toothless/autonomous-security-verified.json")
+        info = attestation_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644 or info.st_size > 4096:
+            return "ready", "unverified"
+        data = json.loads(attestation_path.read_text(encoding="utf-8"))
+        expected = {
+            "status": "verified", "suite": "phase09.1.9-v1",
+            "autonomous_config_sha256": CONFIG_AUTONOMOUS_SHA256,
+            "broker_sha256": AUTONOMOUS_BROKER_SHA256,
+            "worker_sha256": AUTONOMOUS_WORKER_SHA256,
+            "mcp_sha256": AUTONOMOUS_MCP_SHA256,
+            "verifier_sha256": AUTONOMOUS_VERIFIER_SHA256,
+            "service_sha256": AUTONOMOUS_SERVICE_SHA256,
+            "socket_sha256": AUTONOMOUS_SOCKET_SHA256,
+            "tmpfiles_sha256": AUTONOMOUS_TMPFILES_SHA256,
+        }
+        if not isinstance(data, dict) or any(data.get(key) != value for key, value in expected.items()):
+            return "ready", "unverified"
+        return "ready", "verified"
+    except (OSError, KeyError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return "unavailable", "unverified"
+
+
 def _task_timeout(request: dict[str, object], *, browser: bool) -> int:
-    """Allow a longer fixed deadline only for host-marked attachment tasks."""
+    """Select a host-authorized deadline while retaining legacy task bounds."""
     file_task = request.get("file_task")
     requested_timeout = request.get("timeout_seconds")
+    conversation = request.get("conversation_execution")
     if browser:
-        if file_task is not None or requested_timeout is not None:
+        if file_task is not None or requested_timeout is not None or conversation is not None:
             raise ValueError("browser task timeout is fixed")
         return BROWSER_TIMEOUT_SECONDS
+    if conversation is not None:
+        if file_task is not None or not isinstance(conversation, dict):
+            raise ValueError("conversation execution metadata is invalid")
+        conversation_data = cast(dict[str, object], conversation)
+        if not _valid_conversation_execution(conversation_data):
+            raise ValueError("conversation execution metadata is invalid")
+        maximum = VM_AUTONOMOUS_MAX_TIMEOUT_SECONDS if conversation_data.get("profile") == "vm-autonomous" else TIMEOUT_SECONDS
+        if type(requested_timeout) is not int or not 1 <= requested_timeout <= maximum:
+            raise ValueError("conversation execution timeout is outside the approved limit")
+        if conversation_data.get("timeout_seconds") != requested_timeout:
+            raise ValueError("conversation execution timeout does not match its request")
+        return requested_timeout
     if file_task is True and requested_timeout == FILE_TASK_TIMEOUT_SECONDS:
         return FILE_TASK_TIMEOUT_SECONDS
     if file_task is None and requested_timeout is None:
         return TIMEOUT_SECONDS
     raise ValueError("workspace task timeout is not authorized")
+
+
+def _valid_conversation_execution(value: dict[str, object]) -> bool:
+    required = {
+        "conversation_id", "run_id", "workspace_reference", "profile", "timeout_seconds",
+        "max_steps", "idle_timeout_seconds", "stall_grace_seconds", "poll_seconds",
+        "cancellation_id", "session_id",
+    }
+    if set(value) != required:
+        return False
+    try:
+        for field in ("conversation_id", "run_id", "cancellation_id"):
+            uuid.UUID(str(value[field]))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    session_id = value["session_id"]
+    timeout = value["timeout_seconds"]
+    safe_session = session_id is None or (
+        isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id) is not None
+    )
+    profile = value["profile"]
+    idle, grace, poll = value["idle_timeout_seconds"], value["stall_grace_seconds"], value["poll_seconds"]
+    if profile == "vm-autonomous":
+        runtime_limits_valid = (
+            type(timeout) is int and 1 <= timeout <= VM_AUTONOMOUS_MAX_TIMEOUT_SECONDS
+            and value["max_steps"] == VM_AUTONOMOUS_STEP_LIMIT
+            and type(idle) is int and 60 <= idle <= 3600
+            and type(grace) is int and 30 <= grace <= 600
+            and type(poll) is int and 5 <= poll <= 10
+        )
+    else:
+        runtime_limits_valid = (
+            profile == "workspace" and type(timeout) is int and 1 <= timeout <= TIMEOUT_SECONDS
+            and value["max_steps"] == AGENT_STEP_LIMIT
+            and type(idle) is int and 60 <= idle <= 3600
+            and type(grace) is int and 30 <= grace <= 600
+            and type(poll) is int and 1 <= poll <= 10
+        )
+    return (
+        value["workspace_reference"] == "opencode-task-workspace"
+        and type(value["max_steps"]) is int
+        and runtime_limits_valid and safe_session
+    )
 
 
 def _permission_summary(value: object) -> str:
@@ -1432,7 +2250,8 @@ def _permission_summary(value: object) -> str:
 
 
 def main() -> int:
-    global _child, _scope_unit
+    global _conversation_stream_enabled, _conversation_stream_events, _conversation_stream_bytes
+    global _conversation_activity, _conversation_activity_events, _child, _scope_unit
     if os.geteuid() != 0:
         print("FAIL: fixed OpenCode entry point must be invoked through the root-owned worker helper.")
         return 1
@@ -1441,10 +2260,12 @@ def main() -> int:
     if sys.argv[1:] == ["--readiness"]:
         _emit(_readiness_report())
         return 0
-    if sys.argv[1:] in (["--verify-config"], ["--verify-browser-config"]):
+    if sys.argv[1:] in (["--verify-config"], ["--verify-browser-config"], ["--verify-title-config"], ["--verify-autonomous-config"]):
         browser = sys.argv[1] == "--verify-browser-config"
-        config_path = CONFIG_BROWSER if browser else CONFIG
-        config_hash = CONFIG_BROWSER_SHA256 if browser else CONFIG_SHA256
+        title = sys.argv[1] == "--verify-title-config"
+        autonomous = sys.argv[1] == "--verify-autonomous-config"
+        config_path = TITLE_CONFIG if title else CONFIG_AUTONOMOUS if autonomous else CONFIG_BROWSER if browser else CONFIG
+        config_hash = TITLE_CONFIG_SHA256 if title else CONFIG_AUTONOMOUS_SHA256 if autonomous else CONFIG_BROWSER_SHA256 if browser else CONFIG_SHA256
         try:
             valid_hash = hashlib.sha256(config_path.read_bytes()).hexdigest() == config_hash
             if browser:
@@ -1464,8 +2285,12 @@ def main() -> int:
             "XDG_CACHE_HOME": f"{AGENT_HOME}/.cache",
             "OPENCODE_CONFIG": str(config_path),
         }
-        if valid_hash and _verify_effective_config(env, browser=browser):
-            print("PASS: OpenCode version, model, and " + ("browser-only helper-filtered" if browser else "bounded rootless") + " tool policy verified.")
+        standard_valid = valid_hash and (_title_config_ready(env) if title else _verify_effective_config(env, browser=browser, autonomous=autonomous))
+        vm_valid = bool(valid_hash and not title and not browser and not autonomous and _verify_effective_config(
+            env, vm_autonomous=True, vm_timeout_seconds=VM_AUTONOMOUS_MAX_TIMEOUT_SECONDS,
+        ))
+        if standard_valid and (browser or title or autonomous or vm_valid):
+            print("PASS: OpenCode version, model, and " + ("no-tools title" if title else "restricted broker" if autonomous else "browser-only helper-filtered" if browser else "workspace and VM-autonomous profiles") + " tool policy verified.")
             return 0
         print("FAIL: OpenCode verification: " + ",".join(_config_diagnostics or ["config_hash_mismatch"]))
         return 1
@@ -1481,25 +2306,46 @@ def main() -> int:
     if not isinstance(request_raw, dict):
         return _emit({"status": "failed", "error": "Task request does not match the approved model policy."})
     request = cast(dict[str, object], request_raw)
+    if request.get("mode") == "conversation_title":
+        return _run_title_request(request)
     prompt = request.get("prompt")
     profile = request.get("profile", "worker")
-    if request.get("model") != MODEL or not isinstance(prompt, str) or profile not in {"worker", "browser"}:
+    if request.get("model") != MODEL or not isinstance(prompt, str) or profile not in {"worker", "browser", "autonomous", "vm-autonomous"}:
         return _emit({"status": "failed", "error": "Task request does not match the approved model policy."})
     browser = profile == "browser"
+    autonomous = profile == "autonomous"
+    vm_autonomous = profile == "vm-autonomous"
     visible_browser = request.get("visible_browser", False)
+    conversation_execution = request.get("conversation_execution")
+    if conversation_execution is not None and (
+        profile not in {"worker", "autonomous", "vm-autonomous"} or not isinstance(conversation_execution, dict)
+        or not _valid_conversation_execution(cast(dict[str, object], conversation_execution))
+    ):
+        return _emit({"status": "failed", "error": "Conversation execution metadata is invalid."})
+    if vm_autonomous and conversation_execution is None:
+        return _emit({"status": "failed", "error": "VM-autonomous execution requires trusted host limits."})
+    _conversation_stream_enabled = conversation_execution is not None
+    _conversation_stream_events = 0
+    _conversation_stream_bytes = 0
+    _conversation_activity_events = 0
+    _conversation_activity = {}
     task_id = request.get("task_id", "")
     execution_id = request.get("execution_id", "")
     if (not isinstance(visible_browser, bool) or (visible_browser and not browser)
             or (browser and (not isinstance(task_id, str) or not re.fullmatch(r"task-[0-9a-f]{32}", task_id)
                              or not isinstance(execution_id, str) or not re.fullmatch(r"opencode-[0-9a-f]{32}", execution_id)))):
         return _emit({"status": "failed", "error": "Browser task authorization metadata is invalid."})
+    if isinstance(conversation_execution, dict):
+        expected_conversation_profile = "autonomous" if autonomous else "vm-autonomous" if vm_autonomous else "workspace"
+        if conversation_execution.get("profile") != expected_conversation_profile:
+            return _emit({"status": "failed", "error": "Conversation profile does not match its execution request."})
     try:
         timeout_seconds = _task_timeout(request, browser=browser)
     except ValueError:
         return _emit({"status": "failed", "error": "Task runtime did not match the authorized bounded profile."})
-    config_path = CONFIG_BROWSER if browser else CONFIG
-    config_hash = CONFIG_BROWSER_SHA256 if browser else CONFIG_SHA256
-    agent_name = AGENT_BROWSER if browser else AGENT
+    config_path = CONFIG_BROWSER if browser else CONFIG_AUTONOMOUS if autonomous else CONFIG
+    config_hash = CONFIG_BROWSER_SHA256 if browser else CONFIG_AUTONOMOUS_SHA256 if autonomous else CONFIG_SHA256
+    agent_name = AGENT_BROWSER if browser else "toothless-autonomous" if autonomous else AGENT_VM_AUTONOMOUS if vm_autonomous else AGENT
     try:
         config_bytes = config_path.read_bytes()
     except OSError:
@@ -1512,10 +2358,14 @@ def main() -> int:
             "error": "OpenCode Go authentication is missing. Run bash ops/worker/opencode-auth-login.sh from the host and enter the key only at the Ubuntu guest prompt.",
         })
 
-    command = [
-        OPENCODE, "run", "--standalone", "--archived", "--format", "json",
-        "--agent", agent_name, "--model", MODEL, prompt,
-    ]
+    command = [OPENCODE, "run", "--standalone", "--archived", "--format", "json"]
+    session_id = (
+        cast(dict[str, object], conversation_execution).get("session_id")
+        if isinstance(conversation_execution, dict) else None
+    )
+    if isinstance(session_id, str):
+        command.extend(("--session", session_id))
+    command.extend(("--agent", agent_name, "--model", MODEL, prompt))
     env = {
         "HOME": AGENT_HOME,
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -1526,9 +2376,32 @@ def main() -> int:
         "XDG_CACHE_HOME": f"{AGENT_HOME}/.cache",
         "OPENCODE_CONFIG": str(config_path),
     }
-    if not _verify_effective_config(env, browser=browser):
+    timeout_value = timeout_seconds
+    if not _verify_effective_config(
+        env, browser=browser, autonomous=autonomous, vm_autonomous=vm_autonomous,
+        vm_timeout_seconds=timeout_value,
+    ):
         return _emit({"status": "failed", "error": "Effective OpenCode version or bounded tool policy failed verification."})
     started = time.monotonic()
+    if _conversation_stream_enabled:
+        _conversation_activity = {
+            "started_at": started,
+            "last_process_heartbeat": started,
+            "last_meaningful_activity": started,
+            "last_tool_activity": None,
+            "active_tool": None,
+            "active_tool_started_at": None,
+            "last_subprocess_progress": started,
+            "last_observed_output_size": 0,
+            "retry_until": None,
+            "retry_attempt": None,
+            "session_id": None,
+            "session_status": None,
+            "idle_observed_at": None,
+            "phase": "starting",
+            "last_reported_status": None,
+            "last_reported_at": None,
+        }
     browser_runtime_id = uuid.uuid4().hex if browser else ""
     if browser:
         _browser_source_records.clear()
@@ -1569,10 +2442,43 @@ def main() -> int:
         except OSError:
             _stop_browser_helper()
             return _emit({"status": "failed", "error": "OpenCode could not be started in the worker."})
+        if _conversation_stream_enabled:
+            _emit_conversation_status("opencode_started")
         reason = ""
+        stream_offset = 0
+        stream_pending = bytearray()
         fatal_signal: dict[str, object] | None = None
         browser_helper_lost = False
         while _child.poll() is None:
+            if _conversation_stream_enabled:
+                stdout_file.flush()
+                stdout_file.seek(stream_offset)
+                available = stdout_file.read(16 * 1024)
+                stream_offset += len(available)
+                if available:
+                    stream_pending.extend(available)
+                    while b"\n" in stream_pending:
+                        line, _, remainder = stream_pending.partition(b"\n")
+                        stream_pending = bytearray(remainder)
+                        _emit_conversation_event(bytes(line))
+            if _conversation_stream_enabled:
+                now = time.monotonic()
+                _conversation_activity["last_process_heartbeat"] = now
+                output_size = os.fstat(stdout_file.fileno()).st_size + os.fstat(stderr_file.fileno()).st_size
+                observed_size = cast(int, _conversation_activity.get("last_observed_output_size", 0))
+                if output_size > observed_size:
+                    _conversation_activity["last_observed_output_size"] = output_size
+                    _conversation_activity["last_subprocess_progress"] = now
+                conversation_data = cast(dict[str, object], conversation_execution)
+                activity_payload, stalled = _conversation_activity_status(
+                    now, idle_timeout_seconds=cast(int, conversation_data["idle_timeout_seconds"]),
+                    stall_grace_seconds=cast(int, conversation_data["stall_grace_seconds"]),
+                )
+                _emit_conversation_activity(activity_payload)
+                if stalled:
+                    reason = "stalled"
+                    _kill_child(signal.SIGTERM, None)
+                    break
             if browser and visible_browser:
                 fatal_signal = _read_browser_fatal_signal(cast(str, task_id), cast(str, execution_id))
                 if fatal_signal is not None:
@@ -1595,6 +2501,13 @@ def main() -> int:
                 break
             time.sleep(0.05)
         returncode = _child.wait()
+        if _conversation_stream_enabled:
+            stdout_file.flush()
+            stdout_file.seek(stream_offset)
+            stream_pending.extend(stdout_file.read(16 * 1024))
+            if stream_pending.endswith(b"\n"):
+                for line in stream_pending.splitlines():
+                    _emit_conversation_event(bytes(line))
         _child = None
         _scope_unit = None
         if browser and visible_browser and fatal_signal is None:
@@ -1626,18 +2539,27 @@ def main() -> int:
         if reason:
             stdout_file.seek(0)
             partial_raw = stdout_file.read(MAX_OUTPUT_BYTES + 1)
+            failure_status = "incomplete" if reason == "stalled" else reason
             return _emit({
-                "status": reason,
+                "status": failure_status,
                 "error": f"OpenCode {reason.replace('_', ' ')}.",
+                "failure_category": "confirmed_stall" if reason == "stalled" else reason,
+                "text": _partial_assistant_output(partial_raw),
                 "model": MODEL,
                 "duration_seconds": round(time.monotonic() - started, 3),
-                **_partial_event_metadata(partial_raw, execution_id),
+                **_partial_event_metadata(
+                    partial_raw, execution_id,
+                    step_limit=VM_AUTONOMOUS_STEP_LIMIT if vm_autonomous else AGENT_STEP_LIMIT,
+                ),
             })
         stdout_file.seek(0)
         raw = stdout_file.read(MAX_OUTPUT_BYTES + 1)
         stderr_file.seek(0)
         stderr = stderr_file.read(8192).decode("utf-8", errors="replace")
-    answer = _events(raw, returncode, stderr, execution_id=execution_id)
+    answer = _events(
+        raw, returncode, stderr, execution_id=execution_id,
+        step_limit=VM_AUTONOMOUS_STEP_LIMIT if vm_autonomous else AGENT_STEP_LIMIT,
+    )
     answer["model"] = MODEL
     answer["duration_seconds"] = round(time.monotonic() - started, 3)
     return _emit(answer)

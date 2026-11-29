@@ -1,6 +1,15 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "opencode-go/glm-5.3",
+  "providers": {
+    "opencode-go": {
+      "settings": {
+        "timeout": 7200000,
+        "headerTimeout": 7200000,
+        "chunkTimeout": 7200000
+      }
+    }
+  },
   "update": "disable",
   "permissions": [
     {"action": "*", "resource": "*", "effect": "deny"},
@@ -38,6 +47,33 @@
       "mode": "primary",
       "model": "opencode-go/glm-5.3",
       "steps": 12,
+      "permissions": [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "external_directory", "resource": "*", "effect": "deny"},
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "edit", "resource": "*", "effect": "allow"},
+        {"action": "glob", "resource": "*", "effect": "allow"},
+        {"action": "grep", "resource": "*", "effect": "allow"},
+        {"action": "shell", "resource": "*", "effect": "allow"},
+        {"action": "shell", "resource": "sudo *", "effect": "deny"},
+        {"action": "shell", "resource": "su *", "effect": "deny"},
+        {"action": "shell", "resource": "doas *", "effect": "deny"},
+        {"action": "shell", "resource": "apt *", "effect": "deny"},
+        {"action": "shell", "resource": "apt-get *", "effect": "deny"},
+        {"action": "shell", "resource": "dpkg *", "effect": "deny"},
+        {"action": "shell", "resource": "systemctl *", "effect": "deny"},
+        {"action": "shell", "resource": "reboot *", "effect": "deny"},
+        {"action": "shell", "resource": "shutdown *", "effect": "deny"},
+        {"action": "shell", "resource": "mount *", "effect": "deny"},
+        {"action": "shell", "resource": "umount *", "effect": "deny"}
+      ]
+    },
+    "toothless-vm-autonomous": {
+      "description": "VM-autonomous workspace agent with a two-hour trusted runtime limit",
+      "mode": "primary",
+      "model": "opencode-go/glm-5.3",
+      "steps": 1000,
+      "prompt": "For shell commands expected to take longer than two minutes, set an explicit timeout in milliseconds appropriate to the command, never exceeding the trusted task deadline. A running tool may be quiet; do not start duplicate work while it is still running. Never expose credentials in output.",
       "permissions": [
         {"action": "*", "resource": "*", "effect": "deny"},
         {"action": "external_directory", "resource": "*", "effect": "deny"},

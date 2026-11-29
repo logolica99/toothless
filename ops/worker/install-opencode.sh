@@ -36,6 +36,7 @@ for file in guest_install_opencode.sh opencode_task_runner.py browser_mcp.py bro
   ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/$file' >/dev/null" < "$script_dir/$file"
 done
 ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/opencode.json' >/dev/null" < "$script_dir/../opencode/phase05/opencode.json"
+ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/title.json' >/dev/null" < "$script_dir/../opencode/phase05/title.json"
 ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/browser.json' >/dev/null" < "$script_dir/../opencode/phase05/browser.json"
 ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/browser-network-policy.json' >/dev/null" < "$script_dir/../opencode/phase05/browser-network-policy.json"
 ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/browser-control-network-policy.json' >/dev/null" < "$script_dir/../opencode/phase05/browser-control-network-policy.json"

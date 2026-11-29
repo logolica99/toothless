@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from nanobot.worker.execution_store import ExecutionRecord, SqliteExecutionStore
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
-MAX_TIMEOUT_SECONDS = 3600.0
+MAX_TIMEOUT_SECONDS = 7200.0
 MAX_COMMAND_BYTES = 32 * 1024
 MAX_PATH_BYTES = 4096
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
@@ -114,6 +114,27 @@ class FileStat:
     size_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class GuestTelemetry:
+    """Bounded read-only Linux guest measurements, never inferred from host state."""
+
+    allocated_vcpus: int
+    cpu_utilization_percent: float
+    load_average: tuple[float, float, float]
+    memory_total_bytes: int
+    memory_available_bytes: int
+    memory_used_bytes: int
+    swap_total_bytes: int
+    swap_used_bytes: int
+    disk_total_bytes: int
+    disk_used_bytes: int
+    disk_free_bytes: int
+    uptime_seconds: float
+    process_count: int
+    network_rx_bytes: int
+    network_tx_bytes: int
+
+
 class WorkerBackend(Protocol):
     """Narrow transport contract; implementations must never execute locally."""
 
@@ -136,6 +157,8 @@ class WorkerBackend(Protocol):
     async def desktop_available(self) -> bool: ...
 
     async def desktop_control(self, operation: str) -> bool: ...
+
+    async def guest_telemetry(self) -> object: ...
 
 
 class WorkerInterface:
@@ -324,6 +347,43 @@ class WorkerInterface:
             )
         return available
 
+    async def guest_telemetry(self) -> GuestTelemetry:
+        """Fetch and validate one fixed guest metrics snapshot."""
+        value = await self._backend.guest_telemetry()
+        if not isinstance(value, dict):
+            raise WorkerOperationError(WorkerErrorCode.BACKEND_PROTOCOL_ERROR, "Worker returned invalid guest telemetry")
+        payload = cast(dict[str, object], value)
+        keys = {
+            "allocated_vcpus", "cpu_utilization_percent", "load_average", "memory_total_bytes",
+            "memory_available_bytes", "memory_used_bytes", "swap_total_bytes", "swap_used_bytes",
+            "disk_total_bytes", "disk_used_bytes", "disk_free_bytes", "uptime_seconds", "process_count",
+            "network_rx_bytes", "network_tx_bytes",
+        }
+        if set(payload) != keys:
+            raise WorkerOperationError(WorkerErrorCode.BACKEND_PROTOCOL_ERROR, "Worker returned incomplete guest telemetry")
+        integer_fields = keys - {"cpu_utilization_percent", "load_average", "uptime_seconds"}
+        if any(not _is_nonnegative_integer(payload[key]) for key in integer_fields):
+            raise WorkerOperationError(WorkerErrorCode.BACKEND_PROTOCOL_ERROR, "Worker returned invalid guest counters")
+        cpu = payload["cpu_utilization_percent"]
+        uptime = payload["uptime_seconds"]
+        load = payload["load_average"]
+        if (isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or not math.isfinite(cpu) or not 0 <= cpu <= 100
+                or isinstance(uptime, bool) or not isinstance(uptime, (int, float)) or not math.isfinite(uptime) or uptime < 0
+                or not isinstance(load, list) or len(cast(list[object], load)) != 3
+                or any(isinstance(part, bool) or not isinstance(part, (int, float)) or not math.isfinite(part) or part < 0 for part in cast(list[object], load))):
+            raise WorkerOperationError(WorkerErrorCode.BACKEND_PROTOCOL_ERROR, "Worker returned invalid guest measurements")
+        load_values = cast(list[int | float], load)
+        return GuestTelemetry(
+            allocated_vcpus=cast(int, payload["allocated_vcpus"]), cpu_utilization_percent=float(cpu),
+            load_average=(float(load_values[0]), float(load_values[1]), float(load_values[2])),
+            memory_total_bytes=cast(int, payload["memory_total_bytes"]), memory_available_bytes=cast(int, payload["memory_available_bytes"]),
+            memory_used_bytes=cast(int, payload["memory_used_bytes"]), swap_total_bytes=cast(int, payload["swap_total_bytes"]),
+            swap_used_bytes=cast(int, payload["swap_used_bytes"]), disk_total_bytes=cast(int, payload["disk_total_bytes"]),
+            disk_used_bytes=cast(int, payload["disk_used_bytes"]), disk_free_bytes=cast(int, payload["disk_free_bytes"]),
+            uptime_seconds=float(uptime), process_count=cast(int, payload["process_count"]),
+            network_rx_bytes=cast(int, payload["network_rx_bytes"]), network_tx_bytes=cast(int, payload["network_tx_bytes"]),
+        )
+
     async def start_desktop(self) -> bool:
         return await self._desktop_control("start_desktop")
 
@@ -417,6 +477,10 @@ def _size_limit(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
     return value
+
+
+def _is_nonnegative_integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _validate_desktop_png(content: bytes) -> None:

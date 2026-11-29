@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const BASE_PATH = document.querySelector('meta[name="toothless-base-path"]').content.replace(/\/$/, "");
+const THEME_STORAGE_KEY = "toothless-console-theme";
 let cy;
 let selectedId = "";
 let refreshTimer;
@@ -8,7 +9,49 @@ const palette = { project: "#be95ff", task: "#33b1ff", memory: "#42be65", file: 
 
 function setAuthenticated(authenticated) {
   $("refresh").classList.toggle("hidden", !authenticated);
-  $("logout").classList.toggle("hidden", !authenticated);
+  $("account-menu-wrap").classList.toggle("hidden", !authenticated);
+  if (!authenticated) closeAccountMenu();
+}
+
+const THEME_ICONS = {
+  light: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>',
+  dark: '<path d="M20.9 13A8.5 8.5 0 0 1 11 3.1 8.5 8.5 0 1 0 20.9 13Z"/>',
+};
+
+function applyTheme(theme, persist = false) {
+  const selected = theme === "g10" ? "g10" : "g100";
+  document.documentElement.dataset.carbonTheme = selected;
+  const scheme = selected === "g10" ? "light" : "dark";
+  document.querySelector('meta[name="color-scheme"]').content = scheme;
+  const nextTheme = selected === "g10" ? "dark" : "light";
+  const button = $("theme-toggle");
+  const label = `Switch to ${nextTheme} mode`;
+  button.setAttribute("aria-label", label);
+  button.title = label;
+  button.querySelector("span").textContent = `${nextTheme[0].toUpperCase()}${nextTheme.slice(1)} mode`;
+  button.querySelector("svg").innerHTML = THEME_ICONS[nextTheme];
+  if (persist) {
+    try { localStorage.setItem(THEME_STORAGE_KEY, selected); } catch { /* The selected theme remains active for this page view. */ }
+  }
+  updateGraphTheme();
+}
+
+try { applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "g100"); }
+catch { applyTheme("g100"); }
+window.addEventListener("storage", (event) => {
+  if (event.key === THEME_STORAGE_KEY) applyTheme(event.newValue || "g100");
+});
+
+function cookieValue(name) {
+  const prefix = `${name}=`;
+  const item = document.cookie.split(";").map((cookie) => cookie.trim()).find((cookie) => cookie.startsWith(prefix));
+  return item ? decodeURIComponent(item.slice(prefix.length)) : "";
+}
+
+function closeAccountMenu(restoreFocus = false) {
+  $("account-menu").classList.add("hidden");
+  $("account-avatar").setAttribute("aria-expanded", "false");
+  if (restoreFocus) $("account-avatar").focus();
 }
 
 function setStatus(message, busy = false) {
@@ -16,13 +59,37 @@ function setStatus(message, busy = false) {
   $("refresh-status").parentElement.querySelector("i").style.background = busy ? "#e1b873" : "#76d8a8";
 }
 
+async function enterExplorer() {
+  $("session-check").classList.add("hidden");
+  setAuthenticated(true);
+  $("login").classList.add("hidden");
+  $("explorer").classList.remove("hidden");
+  if (!cy) initGraph();
+  await loadProjects();
+  await refreshGraph();
+  clearInterval(refreshTimer);
+  refreshTimer = setInterval(refreshGraph, 10000);
+}
+
+async function resumeConsoleSession() {
+  try {
+    const response = await fetch(`${BASE_PATH}/api/projects`, {
+      credentials: "same-origin", cache: "no-store",
+    });
+    if (response.ok) { await enterExplorer(); return; }
+  } catch { /* Keep the explicit one-time-code fallback available. */ }
+  $("session-check").classList.add("hidden");
+  $("login").classList.remove("hidden");
+}
+
 async function api(path) {
   const response = await fetch(`${BASE_PATH}${path}`, { credentials: "same-origin", cache: "no-store" });
   if (response.status === 401) {
     setAuthenticated(false);
     $("explorer").classList.add("hidden");
+    $("session-check").classList.add("hidden");
     $("login").classList.remove("hidden");
-    $("login-error").textContent = "This session expired or was revoked. Request a fresh one-time code in Telegram.";
+    $("login-error").textContent = "This session expired or was revoked. Sign in to Console or request a fresh one-time code in Telegram.";
     throw new Error("Authentication expired");
   }
   if (!response.ok) throw new Error(`Request failed (${response.status})`);
@@ -56,6 +123,21 @@ function initGraph() {
       $("expand").disabled = true;
     }
   });
+  updateGraphTheme();
+}
+
+function updateGraphTheme() {
+  if (!cy) return;
+  const light = document.documentElement.dataset.carbonTheme === "g10";
+  cy.style().selector("node").style({ color: light ? "#161616" : "#f4f4f4" });
+  cy.style().selector("node:selected").style({ "border-color": light ? "#161616" : "#ffffff" });
+  cy.style().selector("edge").style({
+    "line-color": light ? "#8d8d8d" : "#6f6f6f",
+    "target-arrow-color": light ? "#6f6f6f" : "#a8a8a8",
+    color: light ? "#525252" : "#c6c6c6",
+    "text-background-color": light ? "#f4f4f4" : "#262626",
+  });
+  cy.style().update();
 }
 
 function graphElements(payload) {
@@ -228,10 +310,7 @@ $("login-form").addEventListener("submit", async (event) => {
       body: JSON.stringify({ code }), cache: "no-store",
     });
     if (!response.ok) throw new Error("The one-time code is invalid or expired.");
-    setAuthenticated(true);
-    $("login").classList.add("hidden"); $("explorer").classList.remove("hidden");
-    initGraph(); await loadProjects(); await refreshGraph();
-    clearInterval(refreshTimer); refreshTimer = setInterval(refreshGraph, 10000);
+    await enterExplorer();
   } catch {
     $("login-error").textContent = "That one-time code did not work. Request a fresh code in Telegram.";
   }
@@ -246,9 +325,51 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) refr
 $("fit").addEventListener("click", () => cy?.fit(undefined, 54));
 $("expand").addEventListener("click", expandSelected);
 
-$("logout").addEventListener("click", async () => {
-  await fetch(`${BASE_PATH}/logout`, { method: "POST", credentials: "same-origin", cache: "no-store" });
-  clearInterval(refreshTimer);
-  setAuthenticated(false);
-  $("explorer").classList.add("hidden"); $("login").classList.remove("hidden");
+$("theme-toggle").addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.carbonTheme === "g10" ? "g100" : "g10", true);
 });
+$("account-avatar").addEventListener("click", () => {
+  const opening = $("account-menu").classList.contains("hidden");
+  $("account-menu").classList.toggle("hidden", !opening);
+  $("account-avatar").setAttribute("aria-expanded", String(opening));
+  if (opening) $("account-menu").querySelector("button")?.focus();
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!$("account-menu").classList.contains("hidden")
+      && !$("account-menu").contains(event.target)
+      && !$("account-avatar").contains(event.target)) closeAccountMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("account-menu").classList.contains("hidden")) closeAccountMenu(true);
+});
+
+$("logout").addEventListener("click", async () => {
+  closeAccountMenu();
+  const csrf = cookieValue("toothless_web_csrf");
+  if (csrf) {
+    await fetch(`${BASE_PATH}/app/api/auth/logout`, {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "X-Toothless-CSRF": csrf },
+    });
+    await fetch(`${BASE_PATH}/logout`, { method: "POST", credentials: "same-origin", cache: "no-store" });
+  } else {
+    await fetch(`${BASE_PATH}/logout`, { method: "POST", credentials: "same-origin", cache: "no-store" });
+  }
+  clearInterval(refreshTimer);
+  cy?.destroy(); cy = undefined;
+  setAuthenticated(false);
+  $("explorer").classList.add("hidden"); $("session-check").classList.add("hidden"); $("login").classList.remove("hidden");
+});
+$("logout-all").addEventListener("click", async () => {
+  closeAccountMenu();
+  const csrf = cookieValue("toothless_web_csrf");
+  if (!csrf) { setStatus("Sign in to Console before ending all sessions."); return; }
+  const response = await fetch(`${BASE_PATH}/app/api/auth/logout-all`, {
+    method: "POST", credentials: "same-origin", cache: "no-store",
+    headers: { "X-Toothless-CSRF": csrf },
+  });
+  if (!response.ok) { setStatus("Could not end all sessions. Sign in to Console and try again."); return; }
+  await fetch(`${BASE_PATH}/logout`, { method: "POST", credentials: "same-origin", cache: "no-store" });
+  location.reload();
+});
+void resumeConsoleSession();

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="toothless-base-path" content="__BASE_PATH__">
   <meta name="referrer" content="no-referrer">
   <title>Toothless · Memory Explorer</title>
@@ -19,16 +19,28 @@
     <nav class="cds--header-nav" aria-label="Primary navigation">
       <a class="cds--header-nav__item cds--header-nav__item--active" href="__BASE_PATH__/">Memory</a>
       <a class="cds--header-nav__item" href="__BASE_PATH__/app/">Console</a>
+      <a class="cds--header-nav__item" href="__BASE_PATH__/app/status">Status</a>
     </nav>
     <div class="cds--header-actions">
-      <span class="cds--status-tag"><span aria-hidden="true"></span>Private session</span>
       <button id="refresh" class="cds--icon-button hidden" title="Refresh graph" aria-label="Refresh graph">↻</button>
-      <button id="logout" class="cds--header-logout hidden" title="End this session">Log out</button>
+      <div id="account-menu-wrap" class="account-menu-wrap hidden">
+        <button id="account-avatar" class="cds--icon-button account-avatar" type="button" aria-label="Account options" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3"/><path d="M6.8 18.2c.8-2.4 2.6-3.7 5.2-3.7s4.4 1.3 5.2 3.7"/></svg>
+        </button>
+        <div id="account-menu" class="account-menu hidden" role="menu" aria-label="Account options">
+          <div class="account-menu-status"><i aria-hidden="true"></i><span>Owner session active</span></div>
+          <button id="theme-toggle" class="theme-toggle" type="button" role="menuitem" aria-label="Switch to light mode" title="Switch to light mode"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg><span>Light mode</span></button>
+          <a class="account-menu-link" href="__BASE_PATH__/app/" role="menuitem">Console</a>
+          <button id="logout-all" type="button" role="menuitem">Log out all sessions</button>
+          <button id="logout" type="button" role="menuitem">Log out</button>
+        </div>
+      </div>
     </div>
   </header>
 
   <main class="cds--page">
-    <section id="login" class="login-layout" aria-labelledby="login-title">
+    <div id="session-check" class="session-check" role="status" aria-live="polite"><span class="session-spinner" aria-hidden="true"></span><span>Restoring your session…</span></div>
+    <section id="login" class="login-layout hidden" aria-labelledby="login-title">
       <div class="login-intro">
         <p class="cds--eyebrow">PRIVATE KNOWLEDGE GRAPH</p>
         <h1 id="login-title">Project context,<br>connected.</h1>
@@ -40,7 +52,7 @@
       </div>
       <form id="login-form" class="cds--panel login-form">
         <div class="cds--panel__heading"><p class="cds--eyebrow">OWNER AUTHORIZATION</p><h2>Open Memory Explorer</h2></div>
-        <label class="cds--label" for="token">One-time code from your private Toothless chat</label>
+        <label class="cds--label" for="token">One-time code from your private Toothless chat (if you are not signed in to Console)</label>
         <input class="cds--text-input" id="token" type="password" autocomplete="one-time-code" required placeholder="Enter one-time code">
         <button class="cds--button cds--button--primary" type="submit">Continue to memory graph</button>
         <div id="login-error" class="cds--inline-error" role="alert"></div>
@@ -81,6 +93,7 @@
     </section>
   </main>
   <script src="__BASE_PATH__/assets/cytoscape.umd.js"></script>
+  <script src="__BASE_PATH__/assets/toothless-pet.js" defer></script>
   <script type="module" src="__BASE_PATH__/assets/app.js"></script>
 </body>
 </html>

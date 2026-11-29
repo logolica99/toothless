@@ -206,3 +206,28 @@ async def test_desktop_capture_never_falls_back_when_worker_is_unavailable() -> 
     with pytest.raises(WorkerUnavailableError):
         await worker.capture_desktop_screenshot()
 
+
+@pytest.mark.asyncio
+async def test_guest_telemetry_is_validated_and_unavailable_is_explicit() -> None:
+    metrics: dict[str, object] = {
+        "allocated_vcpus": 4, "cpu_utilization_percent": 12.5, "load_average": [0.2, 0.3, 0.4],
+        "memory_total_bytes": 1000, "memory_available_bytes": 400, "memory_used_bytes": 600,
+        "swap_total_bytes": 200, "swap_used_bytes": 10, "disk_total_bytes": 5000,
+        "disk_used_bytes": 2000, "disk_free_bytes": 3000, "uptime_seconds": 123.5,
+        "process_count": 42, "network_rx_bytes": 300, "network_tx_bytes": 400,
+    }
+    result = await WorkerInterface(FakeWorkerBackend(guest_telemetry=metrics)).guest_telemetry()
+    assert result.allocated_vcpus == 4
+    assert result.cpu_utilization_percent == 12.5
+    assert result.load_average == (0.2, 0.3, 0.4)
+    assert result.memory_used_bytes == 600
+    assert result.network_tx_bytes == 400
+
+    malformed = {**metrics, "cpu_utilization_percent": 101}
+    with pytest.raises(WorkerOperationError) as error:
+        await WorkerInterface(FakeWorkerBackend(guest_telemetry=malformed)).guest_telemetry()
+    assert error.value.code is WorkerErrorCode.BACKEND_PROTOCOL_ERROR
+
+    with pytest.raises(WorkerUnavailableError):
+        await WorkerInterface(FakeWorkerBackend(available=False)).guest_telemetry()
+
