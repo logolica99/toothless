@@ -149,6 +149,14 @@ class SSHWorkerBackend:
             raise _protocol_error("Worker returned invalid desktop control status")
         return value
 
+    async def guest_telemetry(self) -> object:
+        """Request the worker's parameter-free, read-only guest metrics operation."""
+        response = await self._request({"operation": "guest_telemetry"})
+        value = response.get("telemetry")
+        if not isinstance(value, dict):
+            raise _protocol_error("Worker returned invalid guest telemetry")
+        return cast(dict[str, object], value)
+
     async def _request(
         self,
         payload: dict[str, object],

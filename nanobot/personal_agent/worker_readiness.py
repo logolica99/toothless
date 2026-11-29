@@ -27,7 +27,9 @@ def worker_readiness() -> dict[str, Any]:
     result: dict[str, Any] = {
         "vm": "unavailable", "softnet_policy": "unverified", "dns_relay": "unverified",
         "guest_dns": "unverified", "opencode_auth": "unverified", "execution_agent": "unverified",
-        "workspace_profile": "unverified", "browser_profile": "unverified", "worker_ready": False,
+        "workspace_profile": "unverified", "vm_autonomous_profile": "unverified", "browser_profile": "unverified",
+        "autonomous_profile": "unverified", "autonomous_security": "unverified", "worker_ready": False,
+        "runtime_metadata": {}, "title_metadata": {},
     }
     try:
         tart = _run(["tart", "get", WORKER_NAME], timeout=8)
@@ -80,10 +82,27 @@ def worker_readiness() -> dict[str, Any]:
         if not isinstance(payload, dict):
             return result
         guest_data = cast(dict[str, object], payload)
-        for key in ("opencode_auth", "execution_agent", "workspace_profile", "browser_profile", "guest_dns"):
+        for key in ("opencode_auth", "execution_agent", "workspace_profile", "vm_autonomous_profile", "browser_profile", "guest_dns", "autonomous_profile", "autonomous_security"):
             value = guest_data.get(key)
-            if isinstance(value, str) and value in {"ready", "unavailable", "not_configured"}:
+            if isinstance(value, str) and value in {"ready", "unavailable", "not_configured", "verified", "unverified"}:
                 result[key] = value
+        for key in ("runtime_metadata", "vm_autonomous_metadata", "title_metadata"):
+            metadata = guest_data.get(key)
+            if isinstance(metadata, dict):
+                safe_metadata: dict[str, object] = {}
+                allowed = {
+                    "opencode_version", "effective_model", "active_profile", "timeout_seconds", "max_steps",
+                    "effective_title_model", "title_profile", "title_reasoning_effort",
+                    "title_completion_token_limit", "title_input_character_limit", "title_max_steps",
+                    "stall_timeout_seconds", "stall_grace_seconds", "process_poll_seconds",
+                }
+                for name, value in metadata.items():
+                    if name in allowed and (
+                        isinstance(value, str) and len(value) <= 80
+                        or type(value) is int and 0 <= value <= 7200
+                    ):
+                        safe_metadata[name] = value
+                result[key] = safe_metadata
         result["worker_ready"] = all(
             result[key] == expected for key, expected in (
                 ("vm", "running"), ("softnet_policy", "verified"), ("dns_relay", "ready"),

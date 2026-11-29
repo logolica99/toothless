@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="referrer" content="no-referrer">
   <meta name="toothless-base-path" content="__BASE_PATH__">
   <title>Toothless · Private Console</title>
@@ -16,11 +16,14 @@
     <nav class="cds--header-nav" aria-label="Primary navigation">
       <a class="cds--header-nav__item" href="__BASE_PATH__/">Memory</a>
       <a class="cds--header-nav__item cds--header-nav__item--active" href="__BASE_PATH__/app/">Console</a>
+      <a class="cds--header-nav__item" href="__BASE_PATH__/app/status">Status</a>
     </nav>
-    <div class="cds--header-actions"><span class="cds--status-tag"><span aria-hidden="true"></span>Private to your account</span></div>
+    <div id="topbar-context" class="topbar-context hidden"></div>
+    <div class="cds--header-actions"><button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to light mode" title="Switch to light mode"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg><span>Light mode</span></button></div>
   </header>
 
-  <section id="login" class="cds--page auth-layout" aria-labelledby="login-title">
+  <div id="session-check" class="session-check" role="status" aria-live="polite"><span class="session-spinner" aria-hidden="true"></span><span>Restoring your session…</span></div>
+  <section id="login" class="cds--page auth-layout hidden" aria-labelledby="login-title">
     <div class="auth-intro">
       <p class="cds--eyebrow">TOOTHLESS · MAC-HOSTED</p>
       <h1 id="login-title">Your private workspace.</h1>
@@ -54,8 +57,9 @@
 
   <main id="console" class="console hidden">
     <aside class="sidebar" aria-label="Workspace navigation">
-      <div class="sidebar-brand"><span class="cds--brand-mark" aria-hidden="true">T</span><span>Workspace<small>PRIVATE CONSOLE</small></span></div>
-      <button id="new-chat" class="cds--button cds--button--primary new-chat">New conversation</button>
+      <button id="sidebar-toggle" class="cds--button cds--button--secondary sidebar-toggle" type="button" aria-expanded="false" aria-controls="sidebar-content">Conversations and projects</button>
+      <div id="sidebar-content" class="sidebar-content">
+      <button id="new-chat" class="cds--button cds--button--primary new-chat" type="button"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>New conversation</span></button>
       <p class="sidebar-label">WORKSPACE</p>
       <button class="nav-item active" type="button">Conversations</button>
       <button id="projects-button" class="nav-item" type="button">Projects</button>
@@ -63,15 +67,13 @@
       <button id="new-project" class="project-add hidden" type="button">Create project</button>
       <p class="sidebar-label">RECENT CONVERSATIONS</p>
       <div id="history" class="history" aria-label="Recent conversations"></div>
-      <div class="sidebar-bottom">
-        <span class="session-status"><i aria-hidden="true"></i>Owner session active</span>
-        <button id="security-button" type="button">Security</button>
-        <button id="logout-all" type="button">Log out all</button>
-        <button id="logout" type="button">Log out</button>
+      <p id="history-status" class="history-status" role="status" aria-live="polite"></p>
+      <button id="retry-history" class="sidebar-more hidden" type="button">Reload conversations</button>
+      <button id="more-conversations" class="sidebar-more hidden" type="button">Load older conversations</button>
       </div>
     </aside>
     <section class="main">
-      <header class="workspace-header"><div><p class="cds--eyebrow">TOOTHLESS · WORKSPACE</p><h2 id="chat-title">New conversation</h2></div><span id="connection-pill" class="cds--connection-tag">Checking storage…</span></header>
+      <header class="workspace-header"><div class="workspace-heading"><p class="cds--eyebrow">TOOTHLESS · WORKSPACE</p><h2 id="chat-title">New conversation</h2></div><div class="workspace-actions"><button id="conversation-menu-button" class="cds--button cds--button--tertiary conversation-menu-button hidden" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Conversation options"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button><div id="conversation-menu" class="conversation-menu hidden" role="menu"><button id="rename-conversation" type="button" role="menuitem">Rename</button><button id="copy-conversation-link" type="button" role="menuitem">Copy link</button><button id="delete-conversation" type="button" role="menuitem">Delete</button></div><span id="connection-pill" class="cds--connection-tag">Checking storage…</span><div class="account-menu-wrap"><button id="account-avatar" class="account-avatar" type="button" aria-label="Account options" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3"/><path d="M6.8 18.2c.8-2.4 2.6-3.7 5.2-3.7s4.4 1.3 5.2 3.7"/></svg></button><div id="account-menu" class="account-menu hidden" role="menu" aria-label="Account options"><div class="account-menu-status"><i aria-hidden="true"></i><span>Owner session active</span></div><button id="autonomous-policy-button" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 4 7v5c0 5 3.5 8 8 9 4.5-1 8-4 8-9V7l-8-4Z"/><path d="M8 12h8M12 8v8"/></svg><span id="autonomous-policy-label">Restricted automatic execution</span></button><button id="security-button" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 5 6v5c0 4.5 2.9 7.9 7 10 4.1-2.1 7-5.5 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg><span>Security</span></button><button id="logout-all" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="10" cy="7" r="4"/><path d="M20 8v6m-3-3h6"/></svg><span>Log out all sessions</span></button><button id="logout" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/></svg><span>Log out</span></button></div></div></div></header>
       <div id="storage-gate" class="gate hidden">
         <p class="cds--eyebrow">PERSISTENT MEMORY</p>
         <h1>Connect your project database</h1>
@@ -84,11 +86,20 @@
         <details class="setup-details"><summary>Database setup and current limits</summary><p>Apply <code>ops/supabase/migrations/0001_toothless_web.sql</code> then <code>0002_toothless_web_auth.sql</code> in the intended Supabase project. Create a dedicated non-superuser login with no RLS bypass and membership in <code>toothless_web</code>. The controller verifies the schema before storing the DSN.</p><p>Conversation persistence is separate from execution. Automatic dispatch, approvals, event streaming, and resume remain disabled; nothing starts from this page.</p></details>
       </div>
       <div id="chat" class="chat hidden">
-        <div id="messages" class="messages"><div class="welcome"><div class="welcome-mark" aria-hidden="true">T</div><p class="cds--eyebrow">CONVERSATION NOTES</p><h1>A clear place to think.</h1><p>Choose a project or start a new conversation.</p><span>Agent execution is currently disabled.</span></div></div>
-        <form id="composer" class="composer"><textarea class="cds--textarea" id="message" rows="1" maxlength="8000" placeholder="Messages are saved as notes; agent runs are disabled." disabled></textarea><button class="cds--button cds--button--primary" type="submit" disabled aria-label="Save message">Save note</button></form>
-        <p class="disclaimer">Sending saves a conversation note. It never starts a worker run.</p>
+        <button id="load-older-messages" class="cds--button cds--button--tertiary hidden" type="button">Load earlier messages</button>
+        <div id="messages" class="messages" aria-live="polite"><div id="message-lane" class="message-lane"><div class="welcome"><div class="welcome-mark" aria-hidden="true">T</div><p class="cds--eyebrow">CONVERSATION NOTES</p><h1>A clear place to think.</h1><p>Choose a project or start a new conversation.</p><span>Requests wait for one-run owner approval before execution.</span></div></div></div>
+        <button id="jump-latest" class="cds--button cds--button--secondary jump-latest hidden" type="button">Jump to latest</button>
+        <section id="run-approval" class="run-approval hidden" aria-label="One-run approval">
+          <div><p class="cds--eyebrow">OWNER APPROVAL · ONE RUN</p><strong>Review this exact request</strong><p id="run-approval-objective"></p><p class="approval-scope">Target: rootless Ubuntu workspace. Scope includes shell and child processes, public outbound network access, and guest-local OpenCode authentication data. Limit: 120 seconds and 12 steps. This is not a hard external-write sandbox. Approval authorizes this request once; its dispatch grant expires after 24 hours.</p></div>
+          <div class="gate-actions"><button id="approve-run" class="cds--button cds--button--primary" type="button">Approve once</button><button id="reject-run" class="cds--button cds--button--secondary" type="button">Reject</button></div>
+          <p id="run-approval-status" class="cds--status-line" role="status"></p>
+        </section>
+        <div class="chat-status-row"><p id="chat-status" class="chat-status" role="status" aria-live="polite"></p></div>
+        <button id="retry-conversation" class="cds--button cds--button--tertiary retry-message hidden" type="button">Retry loading</button>
+        <button id="retry-message" class="cds--button cds--button--tertiary retry-message hidden" type="button">Retry save</button>
+        <form id="composer" class="composer"><textarea class="cds--textarea" id="message" rows="1" maxlength="8000" placeholder="Message Toothless… Review and approve requests here." disabled></textarea><button id="composer-action" class="cds--button cds--button--primary composer-send" type="submit" disabled aria-label="Request one-run approval" title="Request one-run approval"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button></form>
+        <p class="disclaimer">Requests wait for your approval in this chat. Automatic workspace execution remains disabled until an enforceable external-write boundary is available.</p>
       </div>
-      <footer class="main-footer"><span>Mac-hosted controller</span><span class="footer-separator">·</span><span>Private tailnet access</span></footer>
     </section>
   </main>
 
@@ -101,6 +112,21 @@
       <div class="gate-actions"><button class="cds--button cds--button--primary" type="submit">Update password</button><button id="close-security" class="cds--button cds--button--secondary" type="button">Close</button></div>
     </form>
   </dialog>
+  <dialog id="autonomous-policy-dialog" class="cds--dialog">
+    <form id="autonomous-policy-form" method="dialog" class="cds--panel dialog-panel">
+      <p class="cds--eyebrow">VM AUTOMATIC EXECUTION</p><h2>Authorize routine Ubuntu tasks?</h2>
+      <p class="gate-description">When enabled, new requests enter the durable queue without per-run approval and use the existing non-root Ubuntu OpenCode workspace profile. It provides native project-file and shell tools, can run scripts and tests, and has public outbound network access. The OpenCode identity can also access its guest-local OpenCode authentication data. This is not a hard sandbox against external side effects; do not use this standing authorization for publishing, deployment, or other external actions. You can revoke it at any time; revocation prevents new automatic claims while preserving one-run approval.</p>
+      <p id="autonomous-policy-status" class="cds--status-line" role="status"></p>
+      <div class="gate-actions"><button id="confirm-autonomous-policy" class="cds--button cds--button--primary" type="button">Enable VM task queue</button><button id="disable-autonomous-policy" class="cds--button cds--button--danger hidden" type="button">Revoke authorization</button><button id="close-autonomous-policy" class="cds--button cds--button--secondary" type="button">Cancel</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm-dialog" class="cds--dialog">
+    <form method="dialog" class="cds--panel dialog-panel"><p class="cds--eyebrow">DELETE CONVERSATION</p><h2 id="delete-title">Delete this conversation?</h2><p id="delete-description" class="gate-description">Messages and conversation-associated records will be permanently removed. Project records, files, and external artifacts are not deleted. Unresolved runs prevent deletion.</p><div class="gate-actions"><button id="confirm-delete" class="cds--button cds--button--primary danger-button" type="button">Delete conversation</button><button id="cancel-delete" class="cds--button cds--button--secondary" type="button">Keep conversation</button></div><p id="delete-error" class="cds--status-line" role="alert"></p></form>
+  </dialog>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+  <template id="activity-template"><article class="activity-card" aria-live="polite"><div class="activity-heading"><span class="activity-indicator" aria-hidden="true"></span><div><p class="cds--eyebrow">LIVE RUN ACTIVITY</p><strong class="activity-title"></strong></div><span class="activity-count"></span></div><p class="activity-detail"></p><ol class="activity-log" aria-label="Run activity"></ol></article></template>
+  <script src="__BASE_PATH__/assets/toothless-pet.js" defer></script>
+  <script src="__BASE_PATH__/assets/marked.umd.js" defer></script>
   <script src="__BASE_PATH__/assets/web_console.js" defer></script>
 </body>
 </html>

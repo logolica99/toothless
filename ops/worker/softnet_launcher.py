@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import ipaddress
 import json
 import os
 import pathlib
 import re
 import select
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -32,12 +35,38 @@ GUEST_DNS_HELPER = "/usr/local/libexec/toothless/configure-dns-client"
 GUEST_DNS_HOSTNAME = "opencode.ai"
 GUEST_DNS_RELAY_PROBE = "import socket,struct,sys; name=sys.argv[1]; ident=0x5448; labels=name.encode('ascii').split(b'.'); question=b''.join(bytes((len(label),))+label for label in labels)+b'\\0'+struct.pack('!HH',1,1); packet=struct.pack('!HHHHHH',ident,0x0100,1,0,0,0)+question; sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); sock.settimeout(3); sock.sendto(packet,(sys.argv[2],55353)); data,_=sock.recvfrom(4096); sock.close(); (len(data)>=12 and struct.unpack('!H',data[:2])[0]==ident and data[2]&0x80) or sys.exit('malformed DNS relay response'); print('direct guest relay probe: rcode=%d answers=%d' % (data[3]&15,struct.unpack('!H',data[6:8])[0]))"
 READINESS_MARKER = pathlib.Path("~/.local/share/toothless/worker/protected-launch.json").expanduser()
+PROTECTED_LAUNCH_LOCK = READINESS_MARKER.with_name("protected-launch.lock")
 ALLOWED_HOST_DNS = ("out proto udp @host port 55353", "out proto tcp @host port 55353")
 LEGACY_HOST_DNS = ("out proto udp @host port 53", "out proto tcp @host port 53")
 
 
 class SoftnetControlError(RuntimeError):
     pass
+
+
+def _acquire_protected_launch_lock() -> int:
+    directory = READINESS_MARKER.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory_info = directory.lstat()
+    if (stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode)
+            or directory_info.st_uid != os.getuid() or stat.S_IMODE(directory_info.st_mode) != 0o700):
+        raise SoftnetControlError("Protected worker state directory is not owner-only")
+    descriptor = os.open(
+        PROTECTED_LAUNCH_LOCK,
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    info = os.fstat(descriptor)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        os.close(descriptor)
+        raise SoftnetControlError("Protected worker launch lock is not owner-only")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        raise SoftnetControlError("Another protected worker launcher is already active") from None
+    return descriptor
 
 
 def apply_host_isolation_policy(
@@ -370,19 +399,31 @@ def run_worker(mode: str) -> int:
         print("Usage: softnet_launcher.py {headless|console|serial}", file=sys.stderr)
         return 2
 
-    parent, child = socket.socketpair()
-    command = [
-        "tart",
-        "run",
-        *MODES[mode],
-        "--net-softnet-control-fd",
-        str(child.fileno()),
-        WORKER_VM_NAME,
-    ]
-    process = subprocess.Popen(command, pass_fds=(child.fileno(),))
-    child.close()
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    launch_lock: int | None = None
+
+    def handle_sigterm(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    parent: socket.socket | None = None
+    child: socket.socket | None = None
+    process: subprocess.Popen[bytes] | None = None
     dns_forwarder: subprocess.Popen[str] | None = None
     try:
+        launch_lock = _acquire_protected_launch_lock()
+        parent, child = socket.socketpair()
+        command = [
+            "tart",
+            "run",
+            *MODES[mode],
+            "--net-softnet-control-fd",
+            str(child.fileno()),
+            WORKER_VM_NAME,
+        ]
+        process = subprocess.Popen(command, pass_fds=(child.fileno(),))
+        child.close()
+        child = None
         policy = apply_host_isolation_policy(parent)
         bind_address, client_address = wait_for_softnet_endpoint()
         dns_forwarder = start_dns_forwarder(bind_address, client_address)
@@ -409,7 +450,8 @@ def run_worker(mode: str) -> int:
             time.sleep(0.2)
         return process.returncode or 0
     except (SoftnetControlError, OSError, subprocess.SubprocessError, ValueError) as exc:
-        _terminate(process)
+        if process is not None:
+            _terminate(process)
         diagnostics = ""
         if dns_forwarder is not None:
             _terminate_text(dns_forwarder)
@@ -418,7 +460,8 @@ def run_worker(mode: str) -> int:
         print(f"Worker startup blocked: {exc}{suffix}", file=sys.stderr, flush=True)
         return 1
     except KeyboardInterrupt:
-        _terminate(process)
+        if process is not None:
+            _terminate(process)
         return 130
     finally:
         try:
@@ -428,11 +471,17 @@ def run_worker(mode: str) -> int:
                 READINESS_MARKER.unlink(missing_ok=True)
         except (OSError, ValueError, json.JSONDecodeError):
             pass
-        parent.close()
+        if parent is not None:
+            parent.close()
+        if child is not None:
+            child.close()
         if dns_forwarder is not None:
             _terminate_text(dns_forwarder)
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             _terminate(process)
+        if launch_lock is not None:
+            os.close(launch_lock)
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

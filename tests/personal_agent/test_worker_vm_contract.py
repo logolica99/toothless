@@ -3,6 +3,8 @@ import socket
 import threading
 from pathlib import Path
 
+import pytest
+
 WORKER_OPS = Path("ops/worker")
 
 
@@ -217,7 +219,7 @@ def test_protected_start_reports_resolver_and_direct_relay_after_lookup_timeout(
         softnet_launcher.configure_and_verify_guest_dns()
 
 
-def test_run_worker_stops_tart_when_guest_dns_readiness_fails(monkeypatch, capsys) -> None:
+def test_run_worker_stops_tart_when_guest_dns_readiness_fails(monkeypatch, capsys, tmp_path) -> None:
 
     from ops.worker import softnet_launcher
 
@@ -239,6 +241,9 @@ def test_run_worker_stops_tart_when_guest_dns_readiness_fails(monkeypatch, capsy
             self.returncode = -9
 
     vm = FakeProcess()
+
+    monkeypatch.setattr(softnet_launcher, "READINESS_MARKER", tmp_path / "worker" / "protected-launch.json")
+    monkeypatch.setattr(softnet_launcher, "PROTECTED_LAUNCH_LOCK", tmp_path / "worker" / "protected-launch.lock")
 
     class ExitedDnsProcess:
         stdout = None
@@ -270,6 +275,21 @@ def test_run_worker_stops_tart_when_guest_dns_readiness_fails(monkeypatch, capsy
         guest.close()
     assert vm.returncode == -15
     assert "Worker startup blocked: Trusted guest DNS could not be reapplied and verified" in capsys.readouterr().err
+
+
+def test_protected_launch_lock_prevents_duplicate_softnet_launchers(tmp_path, monkeypatch) -> None:
+    from ops.worker import softnet_launcher
+
+    marker = tmp_path / "worker" / "protected-launch.json"
+    monkeypatch.setattr(softnet_launcher, "READINESS_MARKER", marker)
+    monkeypatch.setattr(softnet_launcher, "PROTECTED_LAUNCH_LOCK", marker.with_name("protected-launch.lock"))
+    first = softnet_launcher._acquire_protected_launch_lock()
+    try:
+        with pytest.raises(softnet_launcher.SoftnetControlError, match="already active"):
+            softnet_launcher._acquire_protected_launch_lock()
+    finally:
+        import os
+        os.close(first)
 
 
 def test_destructive_lifecycle_actions_have_fixed_targets_and_confirmation() -> None:

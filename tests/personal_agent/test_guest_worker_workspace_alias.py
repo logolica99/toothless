@@ -29,6 +29,15 @@ def test_opencode_workspace_alias_resolves_and_round_trips_paths(
     assert guest._workspace_path(".", allow_dot=True) == general
 
 
+def test_guest_telemetry_is_a_fixed_parameter_free_operation(monkeypatch: pytest.MonkeyPatch) -> None:
+    metrics = {"allocated_vcpus": 2, "cpu_utilization_percent": 0.0}
+    monkeypatch.setattr(guest, "_guest_telemetry", lambda: metrics)
+
+    assert guest._dispatch({"operation": "guest_telemetry"}) == {"ok": True, "result": {"telemetry": metrics}}
+    with pytest.raises(guest.AgentError, match="does not accept additional fields"):
+        guest._dispatch({"operation": "guest_telemetry", "command": "id"})
+
+
 def test_opencode_workspace_alias_rejects_traversal_and_external_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

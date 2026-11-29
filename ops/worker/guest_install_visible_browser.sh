@@ -49,6 +49,10 @@ fi
 /usr/bin/install -o root -g root -m 0755 "$source_dir/visible_browser_broker.py" /usr/local/libexec/toothless/visible_browser_broker.py
 /usr/bin/install -o root -g root -m 0755 "$source_dir/browser_mcp.py" /usr/local/libexec/toothless/browser_mcp.py
 /usr/bin/install -o root -g root -m 0755 "$source_dir/opencode_task_runner.py" /usr/local/libexec/toothless/opencode-task-runner
+/usr/bin/test "$(/usr/bin/sha256sum "$source_dir/title.json" | /usr/bin/awk '{print $1}')" = 36a5c86c9f1a8e1ffc908dcf2862a7922c278bd2a2e79a892f7ff3f4944eb175
+/usr/bin/install -o root -g root -m 0644 "$source_dir/title.json" /etc/toothless/opencode-title.json
+/usr/bin/test "$(/usr/bin/sha256sum /etc/toothless/opencode-title.json | /usr/bin/awk '{print $1}')" = 36a5c86c9f1a8e1ffc908dcf2862a7922c278bd2a2e79a892f7ff3f4944eb175
+/usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-title-config
 /usr/bin/install -o root -g root -m 0755 "$source_dir/toothless-desktop-session.sh" /usr/local/libexec/toothless/desktop-session
 /usr/bin/install -o root -g root -m 0644 "$source_dir/toothless-desktop.service" /etc/systemd/system/toothless-desktop.service
 /usr/bin/systemd-analyze verify /etc/systemd/system/toothless-browser-auth-dir.service /etc/systemd/system/toothless-desktop.service

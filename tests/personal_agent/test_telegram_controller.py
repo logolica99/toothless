@@ -4,14 +4,17 @@ import asyncio
 import json
 import logging
 import socket
+import uuid
 from contextlib import AbstractContextManager, nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 import pytest
 
 from nanobot.personal_agent import telegram_controller as controller
+from nanobot.personal_agent.conversation_title import GeneratedTitle
 from nanobot.personal_agent.task_store import TaskEvent, TaskStatus
 from nanobot.worker.execution_store import SqliteExecutionStore
 from nanobot.worker.fake import FakeCommandPlan, FakeWorkerBackend
@@ -122,6 +125,289 @@ def _app(
         worker_provider=worker_provider,
     )
     return app, sent, client
+
+
+@pytest.mark.asyncio
+async def test_controller_processes_one_persisted_title_job_with_compare_and_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    conversation_id = str(uuid.uuid4())
+    updated_at = datetime.now(UTC)
+    observed: dict[str, object] = {}
+
+    class Store:
+        async def get_conversation(self, _conversation_id: uuid.UUID) -> dict[str, str]:
+            return {"updated_at": updated_at.isoformat()}
+
+        async def update_generated_conversation_title(self, _conversation_id, title, **kwargs):
+            observed.update({"title": title, **kwargs})
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    async def generate(first_message, model, _worker_provider, *, execution_id):
+        observed.update({"first_message": first_message, "model": model, "execution_id": execution_id})
+        return GeneratedTitle("Create a Tiny CSV Tool", None, None)
+
+    monkeypatch.setattr(controller, "generate_conversation_title", generate)
+    app._web_agent_store = Store()  # type: ignore[assignment]
+    assert app.store.claim_title_attempt(
+        conversation_id, "opencode-go/glm-5.3-flash", "Create a small CSV generator",
+    ) == 1
+    job = app.store.claim_next_title_job()
+    assert job is not None
+
+    await app._execute_conversation_title(job)
+
+    assert observed == {
+        "first_message": "Create a small CSV generator",
+        "model": "opencode-go/glm-5.3-flash",
+        "execution_id": f"opencode-title-{uuid.UUID(conversation_id).hex}",
+        "title": "Create a Tiny CSV Tool",
+        "expected_title": "Create a small CSV generator",
+        "expected_updated_at": updated_at,
+    }
+    state = app.store._db.execute(
+        "SELECT state,attempts FROM web_conversation_titles WHERE conversation_id=?", (conversation_id,),
+    ).fetchone()
+    assert tuple(state) == ("completed", 1)
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_telegram_web_approval_wakes_dispatcher_and_protected_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    run_id = str(uuid.uuid4())
+    run = {
+        "id": run_id, "conversation_id": str(uuid.uuid4()), "client_request_id": str(uuid.uuid4()),
+        "objective": "Create a bounded local file", "state": "awaiting_approval",
+        "permission_scope": "workspace-v1-once", "session_id": None,
+    }
+    observed: list[str] = []
+
+    class Store:
+        async def get_agent_run(self, _run_id: uuid.UUID) -> dict[str, Any]:
+            return run
+
+        async def transition_agent_run(self, _run_id: uuid.UUID, state: str, **_kwargs: Any) -> None:
+            run["state"] = state
+
+        async def close(self) -> None:
+            return None
+
+    async def open_store() -> Store:
+        return Store()
+
+    async def start_worker(reason: str) -> dict[str, Any]:
+        observed.append(reason)
+        return {"accepted": True, "state": "starting"}
+
+    monkeypatch.setattr(app, "_open_web_agent_store", open_store)
+    monkeypatch.setattr(controller, "request_worker_start", start_worker)
+    monkeypatch.setattr(controller, "worker_supervisor_status", lambda: {"state": "starting"})
+
+    reply = await app._apply_web_run_approval("web_run_approve", run_id)
+
+    assert run["state"] == "queued"
+    assert observed == ["authorized_queue"]
+    assert app._dispatcher_wake.is_set()
+    assert "starting or undergoing readiness checks" in reply
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_controller_starts_managed_web_supervisor_before_telegram_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    order: list[str] = []
+
+    def start_web() -> None:
+        order.append("web")
+
+    async def telegram_api(_method: str, _payload: dict[str, Any]) -> Any:
+        order.append("telegram")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(app, "_start_memory_explorer_supervisor", start_web)
+    monkeypatch.setattr(app, "_api", telegram_api)
+    with pytest.raises(asyncio.CancelledError):
+        await app.run()
+    assert order == ["web", "telegram"]
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_managed_web_supervisor_retries_after_child_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    exited = asyncio.Event()
+    retrying = asyncio.Event()
+
+    class Child:
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            await exited.wait()
+            return self.returncode or 0
+
+    child = Child()
+    calls = 0
+
+    async def ensure() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            app._memory_explorer_process = child  # type: ignore[assignment]
+            return True
+        app._memory_explorer_process = None
+        retrying.set()
+        return False
+
+    monkeypatch.setattr(app, "_ensure_memory_explorer", ensure)
+    supervisor = asyncio.create_task(app._supervise_memory_explorer())
+    await asyncio.sleep(0)
+    child.returncode = 23
+    exited.set()
+    await asyncio.wait_for(retrying.wait(), timeout=2.5)
+    app._memory_explorer_closing = True
+    supervisor.cancel()
+    await asyncio.gather(supervisor, return_exceptions=True)
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_managed_web_supervisor_exponential_backoff_survives_fast_crashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    delays: list[float] = []
+
+    class Child:
+        returncode = 23
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    async def ensure() -> bool:
+        app._memory_explorer_process = Child()  # type: ignore[assignment]
+        return True
+
+    async def capture_sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 3:
+            app._memory_explorer_closing = True
+
+    monkeypatch.setattr(app, "_ensure_memory_explorer", ensure)
+    monkeypatch.setattr(controller.asyncio, "sleep", capture_sleep)
+    await app._supervise_memory_explorer()
+    assert delays == [1.0, 2.0, 4.0]
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_managed_web_supervisor_is_restarted_after_unexpected_completion(
+    tmp_path: Path,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    stopped = asyncio.Event()
+    original = asyncio.create_task(asyncio.sleep(0))
+    await original
+    app._memory_explorer_supervisor_task = original
+
+    async def wait_until_stopped() -> None:
+        await stopped.wait()
+
+    app._supervise_memory_explorer = wait_until_stopped  # type: ignore[method-assign]
+    app._start_memory_explorer_supervisor()
+    replacement = app._memory_explorer_supervisor_task
+    assert replacement is not None and replacement is not original
+    assert not replacement.done()
+
+    app._memory_explorer_closing = True
+    replacement.cancel()
+    await asyncio.gather(replacement, return_exceptions=True)
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_managed_web_ensure_serializes_startup_and_creates_one_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    spawn_count = 0
+
+    class Child:
+        returncode: int | None = None
+        stdout = asyncio.StreamReader()
+        stderr = asyncio.StreamReader()
+
+        def terminate(self) -> None:
+            self.returncode = -15
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+    child = Child()
+    child.stdout.feed_eof()
+    child.stderr.feed_eof()
+    probe_calls = 0
+
+    async def http_probe() -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return probe_calls > 1
+
+    async def spawn(*_args: Any, **_kwargs: Any) -> Child:
+        nonlocal spawn_count
+        spawn_count += 1
+        return child
+
+    monkeypatch.setattr(app, "_memory_explorer_http_probe", http_probe)
+    monkeypatch.setattr(controller.asyncio, "create_subprocess_exec", spawn)
+    results = await asyncio.gather(app._ensure_memory_explorer(), app._ensure_memory_explorer())
+    assert results == [True, True]
+    assert spawn_count == 1
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_controller_close_does_not_unlink_dispatcher_socket_it_did_not_create(
+    tmp_path: Path,
+) -> None:
+    path = controller.dispatcher_socket_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(path))
+    app, _sent, client = _app(tmp_path)
+    try:
+        await app.close()
+        assert path.is_socket()
+    finally:
+        listener.close()
+        path.unlink(missing_ok=True)
+        await client.aclose()
+
+
+def test_personal_agent_test_home_isolated_from_owner_runtime() -> None:
+    home = Path.home()
+    assert home.name == "home"
+    assert home.parent.parent.name.startswith("tl-pa-")
+    assert controller.dispatcher_socket_path().is_relative_to(home.parent)
 
 
 def test_commands_are_limited_and_unknown_text_does_not_dispatch() -> None:
@@ -1671,6 +1957,114 @@ def test_protected_env_file_and_numeric_owner_validation(tmp_path: Path, monkeyp
     env_file.chmod(0o644)
     with pytest.raises(RuntimeError, match="permissions 0600"):
         controller.TelegramConfig.from_environment()
+
+
+@pytest.mark.asyncio
+async def test_managed_memory_explorer_failure_logs_exit_and_safe_category(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+
+    def stream_with(text: str) -> asyncio.StreamReader:
+        stream = asyncio.StreamReader()
+        stream.feed_data(text.encode())
+        stream.feed_eof()
+        return stream
+
+    class FailedProcess:
+        returncode = 17
+        stdout = stream_with("startup output\n")
+        stderr = stream_with("SSLCertVerificationError: private DSN postgresql://u:secret@host\n")
+
+    async def spawn(*_args: str, **kwargs: Any) -> FailedProcess:
+        assert kwargs["stdout"] is asyncio.subprocess.PIPE
+        assert kwargs["stderr"] is asyncio.subprocess.PIPE
+        return FailedProcess()
+
+    async def refused(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(controller.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(app, "_memory_explorer_http_probe", refused)
+    caplog.set_level("WARNING", logger=controller.LOGGER.name)
+    assert not await app._ensure_memory_explorer()
+    assert "exit_code=17" in caplog.text
+    assert "error_category=tls_verification" in caplog.text
+    assert "secret" not in caplog.text
+    assert "postgresql://" not in caplog.text
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_managed_memory_explorer_live_process_without_listener_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+
+    class LiveButNotReadyProcess:
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+    process = LiveButNotReadyProcess()
+    app._memory_explorer_process = process  # type: ignore[assignment]
+
+    async def refused(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    async def unexpected_spawn(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("an alive managed process must not trigger a second spawn")
+
+    monkeypatch.setattr(app, "_memory_explorer_http_probe", refused)
+    monkeypatch.setattr(controller.asyncio, "create_subprocess_exec", unexpected_spawn)
+    caplog.set_level("WARNING", logger=controller.LOGGER.name)
+    assert not await app._ensure_memory_explorer()
+    assert "HTTP readiness failed" in caplog.text
+    await app.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_line", "expected"), [(b"HTTP/1.1 200 OK\r\n", True), (b"HTTP/1.1 503 Busy\r\n", False)])
+async def test_managed_memory_explorer_probe_requires_http_login_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_line: bytes, expected: bool,
+) -> None:
+    app, _sent, client = _app(tmp_path)
+    requests: list[bytes] = []
+
+    class Writer:
+        def write(self, data: bytes) -> None:
+            requests.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def open_connection(*_args: Any, **_kwargs: Any) -> tuple[asyncio.StreamReader, Writer]:
+        response = asyncio.StreamReader()
+        response.feed_data(status_line)
+        response.feed_eof()
+        return response, Writer()
+
+    monkeypatch.setattr(controller.asyncio, "open_connection", open_connection)
+    assert await app._memory_explorer_http_probe() is expected
+    assert requests == [
+        b"GET /memory/app/login HTTP/1.1\r\n"
+        b"Host: 127.0.0.1:8768\r\n"
+        b"Connection: close\r\n\r\n"
+    ]
+    await app.close()
+    await client.aclose()
 
 
 def test_update_store_refuses_shared_parent_without_changing_permissions(tmp_path: Path) -> None:

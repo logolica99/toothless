@@ -54,6 +54,8 @@ flowchart TD
 
 The controller is deterministic: it receives Telegram instructions, owns task state, applies permissions and stops/restarts worker jobs. **OpenCode performs reasoning and execution inside the Linux VM**. Development instructions for coding the project (`instruction.md`) are distinct from deployment agent operating rules (`agent-instructions.md`). Never copy the developer's host home, login material, credentials or unrestricted CLI configuration into the guest. An OpenCode session's own history is not the authoritative task database.
 
+**Current deployed topology (2026-11-25; deployment status, not a new design requirement):** the web-first migration is deployed as separate `com.toothless.core` (durable web-run dispatcher and title queue), `com.toothless.web` (authenticated localhost website), and `com.toothless.protected-worker-supervisor` services. The Telegram controller/poller is intentionally inactive. The web service signals only the core's fixed owner-only wake socket; core processes exact one-shot website approvals and does not consume legacy Telegram tasks or schedules. Historical Telegram tasks and schedules are preserved, not replayed or retargeted. The worker supervisor's `always_on` policy controls protected VM availability only and is not execution authorization. Check `docs/status.md` and the current Phase 09.1.9 report for dated acceptance evidence; never infer current health from this static specification.
+
 | Component | Location / privilege |
 | --- | --- |
 | Telegram token, authoritative tasks, schedules, approvals, artifact store | Trusted Mac host |

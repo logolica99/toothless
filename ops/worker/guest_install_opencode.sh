@@ -75,6 +75,7 @@ if runuser -u toothless-agent -- test -r /home/admin/.toothless-opencode-data/op
 fi
 install -o root -g root -m 0755 "$source_dir/opencode_task_runner.py" /usr/local/libexec/toothless/opencode-task-runner
 install -o root -g root -m 0644 "$source_dir/opencode.json" /etc/toothless/opencode.json
+install -o root -g root -m 0644 "$source_dir/title.json" /etc/toothless/opencode-title.json
 install -o root -g root -m 0755 "$source_dir/browser_mcp.py" /usr/local/libexec/toothless/browser_mcp.py
 install -o root -g root -m 0755 "$source_dir/browser_mcp_bridge.py" /usr/local/libexec/toothless/browser_mcp_bridge.py
 install -o root -g root -m 0644 "$source_dir/browser.json" /etc/toothless/browser.json
@@ -82,10 +83,13 @@ install -o root -g root -m 0644 "$source_dir/browser-network-policy.json" /etc/t
 install -o root -g root -m 0644 "$source_dir/browser-control-network-policy.json" /etc/toothless/browser-control-network-policy.json
 config_sha256="$(sha256sum "$source_dir/opencode.json" | awk '{print $1}')"
 [[ "$(sha256sum /etc/toothless/opencode.json | awk '{print $1}')" == "$config_sha256" ]]
+title_config_sha256="$(sha256sum "$source_dir/title.json" | awk '{print $1}')"
+[[ "$(sha256sum /etc/toothless/opencode-title.json | awk '{print $1}')" == "$title_config_sha256" ]]
 [[ "$(sha256sum /usr/local/bin/opencode | awk '{print $1}')" == "$binary_sha256" ]]
 runuser -u toothless-agent -- env HOME=/home/toothless-agent XDG_CONFIG_HOME=/home/toothless-agent/.config XDG_DATA_HOME=/home/toothless-agent/.local/share XDG_STATE_HOME=/home/toothless-agent/.local/state XDG_CACHE_HOME=/home/toothless-agent/.cache OPENCODE_CONFIG=/etc/toothless/opencode.json /usr/local/bin/opencode service set port 49375
 /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-config
 /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-browser-config
+/usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-title-config
 [[ -x /home/toothless-agent/.local/share/toothless/browser-smoke/venv/bin/python ]]
 [[ -x /home/toothless-agent/.local/share/toothless/browser-smoke/chromium/chrome-headless-shell-linux-arm64/chrome-headless-shell ]]
 printf 'OpenCode CLI binary SHA-256: %s\n' "$(sha256sum /usr/local/bin/opencode | awk '{print $1}')"

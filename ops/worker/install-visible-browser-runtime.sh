@@ -44,4 +44,5 @@ ssh "${ssh_options[@]}" "admin@$worker_ip" "mkdir -m 0700 -- '$remote_dir'"
 for file in guest_install_visible_browser.sh opencode_task_runner.py browser_mcp.py visible_browser_broker.py toothless-desktop-session.sh toothless-desktop.service toothless-browser-authorizations.conf toothless-browser-auth-dir.service; do
   ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/$file' >/dev/null" < "$script_dir/$file"
 done
+ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/title.json' >/dev/null" < "$script_dir/../opencode/phase05/title.json"
 ssh "${ssh_options[@]}" "admin@$worker_ip" "sudo -n bash '$remote_dir/guest_install_visible_browser.sh' '$remote_dir'"

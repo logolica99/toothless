@@ -21,6 +21,7 @@ guest_host_key="$(tart exec "$WORKER_VM_NAME" sudo -n cat /etc/ssh/ssh_host_ed25
 known_hosts="$(mktemp "${TMPDIR:-/tmp}/toothless-runner-known-hosts.XXXXXX")"
 remote_dir="/tmp/toothless-opencode-runner-$(/usr/bin/uuidgen | tr '[:upper:]' '[:lower:]')"
 expected_hash="$(shasum -a 256 "$script_dir/opencode_task_runner.py" | awk '{print $1}')"
+expected_config_hash="$(shasum -a 256 "$script_dir/../opencode/phase05/opencode.json" | awk '{print $1}')"
 printf '%s %s\n' "$worker_ip" "$guest_host_key" > "$known_hosts"
 chmod 600 "$known_hosts"
 ssh_options=(
@@ -39,18 +40,45 @@ trap cleanup EXIT
 
 ssh "${ssh_options[@]}" "admin@$worker_ip" "mkdir -m 0700 -- '$remote_dir'"
 ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/opencode_task_runner.py' >/dev/null" < "$script_dir/opencode_task_runner.py"
+ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/title.json' >/dev/null" < "$script_dir/../opencode/phase05/title.json"
+ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/opencode.json' >/dev/null" < "$script_dir/../opencode/phase05/opencode.json"
 actual_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sha256sum '$remote_dir/opencode_task_runner.py' | awk '{print \$1}'" | tr -d '\r')"
 [[ "$actual_hash" == "$expected_hash" ]] || {
   printf 'Staged OpenCode runner hash verification failed.\n' >&2
   exit 1
 }
+actual_config_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sha256sum '$remote_dir/opencode.json' | awk '{print \$1}'" | tr -d '\r')"
+[[ "$actual_config_hash" == "$expected_config_hash" ]] || {
+  printf 'Staged OpenCode workspace profile hash verification failed.\n' >&2
+  exit 1
+}
+ssh "${ssh_options[@]}" "admin@$worker_ip" \
+  "sudo -n install -o root -g root -m 0644 -- '$remote_dir/opencode.json' /etc/toothless/opencode.json"
 ssh "${ssh_options[@]}" "admin@$worker_ip" \
   "sudo -n install -o root -g root -m 0755 -- '$remote_dir/opencode_task_runner.py' /usr/local/libexec/toothless/opencode-task-runner"
+title_hash="$(shasum -a 256 "$script_dir/../opencode/phase05/title.json" | awk '{print $1}')"
+staged_title_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sha256sum '$remote_dir/title.json' | awk '{print \$1}'" | tr -d '\r')"
+[[ "$staged_title_hash" == "$title_hash" ]] || {
+  printf 'Staged title-only OpenCode config hash verification failed.\n' >&2
+  exit 1
+}
+ssh "${ssh_options[@]}" "admin@$worker_ip" \
+  "sudo -n install -o root -g root -m 0644 -- '$remote_dir/title.json' /etc/toothless/opencode-title.json"
 installed_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sudo -n sha256sum /usr/local/libexec/toothless/opencode-task-runner | awk '{print \$1}'" | tr -d '\r')"
 [[ "$installed_hash" == "$expected_hash" ]] || {
   printf 'Installed OpenCode runner hash verification failed.\n' >&2
   exit 1
 }
+installed_config_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sudo -n sha256sum /etc/toothless/opencode.json | awk '{print \$1}'" | tr -d '\r')"
+[[ "$installed_config_hash" == "$expected_config_hash" ]] || {
+  printf 'Installed OpenCode workspace profile hash verification failed.\n' >&2
+  exit 1
+}
+installed_title_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sudo -n sha256sum /etc/toothless/opencode-title.json | awk '{print \$1}'" | tr -d '\r')"
+[[ "$installed_title_hash" == "$title_hash" ]] || {
+  printf 'Installed title profile hash verification failed.\n' >&2
+  exit 1
+}
 ssh "${ssh_options[@]}" "admin@$worker_ip" \
-  'sudo -n /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-config && sudo -n /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-browser-config'
-printf 'Installed the reviewed OpenCode runner update over pinned-key SSH. SHA-256: %s\n' "$expected_hash"
+  'sudo -n /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-config && sudo -n /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-browser-config && sudo -n /usr/bin/python3 /usr/local/libexec/toothless/opencode-task-runner --verify-title-config'
+printf 'Installed the reviewed OpenCode runner and VM-autonomous profile over pinned-key SSH. Runner SHA-256: %s; profile SHA-256: %s\n' "$expected_hash" "$expected_config_hash"

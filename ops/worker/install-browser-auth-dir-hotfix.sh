@@ -92,6 +92,12 @@ ssh "${ssh_options[@]}" "admin@$worker_ip" "mkdir -m 0700 -- '$remote_dir'"
 for file in toothless-browser-authorizations.conf toothless-browser-auth-dir.service toothless-desktop.service opencode_task_runner.py visible_browser_broker.py browser_mcp.py; do
   ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/$file' >/dev/null" < "$script_dir/$file"
 done
+ssh "${ssh_options[@]}" "admin@$worker_ip" "tee '$remote_dir/title.json' >/dev/null" < "$script_dir/../opencode/phase05/title.json"
+title_hash="$(shasum -a 256 "$script_dir/../opencode/phase05/title.json" | awk '{print $1}')"
+[[ "$title_hash" == 36a5c86c9f1a8e1ffc908dcf2862a7922c278bd2a2e79a892f7ff3f4944eb175 ]] || {
+  printf 'Reviewed OpenCode title profile hash does not match.\n' >&2
+  exit 1
+}
 
 ssh "${ssh_options[@]}" "admin@$worker_ip" \
   "sudo -n install -d -o root -g root -m 0755 /etc/tmpfiles.d /etc/systemd/system /usr/local/libexec/toothless && \
@@ -99,11 +105,19 @@ ssh "${ssh_options[@]}" "admin@$worker_ip" \
    sudo -n install -o root -g root -m 0644 '$remote_dir/toothless-browser-auth-dir.service' /etc/systemd/system/toothless-browser-auth-dir.service && \
    sudo -n install -o root -g root -m 0644 '$remote_dir/toothless-desktop.service' /etc/systemd/system/toothless-desktop.service && \
    sudo -n install -o root -g root -m 0755 '$remote_dir/opencode_task_runner.py' /usr/local/libexec/toothless/opencode-task-runner && \
+   sudo -n install -o root -g root -m 0644 '$remote_dir/title.json' /etc/toothless/opencode-title.json && \
    sudo -n install -o root -g root -m 0755 '$remote_dir/visible_browser_broker.py' /usr/local/libexec/toothless/visible_browser_broker.py && \
    sudo -n install -o root -g root -m 0755 '$remote_dir/browser_mcp.py' /usr/local/libexec/toothless/browser_mcp.py && \
    sudo -n /usr/bin/systemd-analyze verify /etc/systemd/system/toothless-browser-auth-dir.service /etc/systemd/system/toothless-desktop.service && \
    sudo -n /usr/bin/systemctl daemon-reload && \
    sudo -n /usr/bin/systemctl restart toothless-desktop.service"
+
+staged_title_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sha256sum '$remote_dir/title.json' | awk '{print \$1}'" | tr -d '\r')"
+installed_title_hash="$(ssh "${ssh_options[@]}" "admin@$worker_ip" "sudo -n sha256sum /etc/toothless/opencode-title.json | awk '{print \$1}'" | tr -d '\r')"
+[[ "$staged_title_hash" == "$title_hash" && "$installed_title_hash" == "$title_hash" ]] || {
+  printf 'Title profile hash verification failed after the desktop deployment.\n' >&2
+  exit 1
+}
 
 ssh "${ssh_options[@]}" "admin@$worker_ip" \
   'sudo -n /usr/bin/python3 -c '\''import grp,os,stat; p="/run/toothless-browser-authorizations"; s=os.lstat(p); assert stat.S_ISDIR(s.st_mode) and s.st_uid==0 and s.st_gid==grp.getgrnam("toothless-browser").gr_gid and stat.S_IMODE(s.st_mode)==0o750; assert not list(__import__("pathlib").Path(p).glob("opencode-*.json")); print("PASS: empty root-owned 0750 authorization directory created")'\'' && sudo -n /usr/bin/bash -euc '\''for attempt in $(seq 1 30); do if systemctl is-active --quiet toothless-desktop.service && test -S /run/toothless-desktop/visible-browser.sock; then exit 0; fi; sleep 1; done; echo "Desktop service did not become ready" >&2; systemctl status toothless-desktop.service --no-pager >&2; exit 1'\'''

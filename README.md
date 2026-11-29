@@ -2,132 +2,80 @@
 
 <h1 align="center">Toothless</h1>
 
-<p align="center">A personal AI agent with a trusted Mac controller and an isolated Ubuntu worker.</p>
+<p align="center">A private, web-first AI workspace with a Mac control plane and a protected Ubuntu execution worker.</p>
 
-<p align="center"><strong>Owner-approved tasks. Protected worker. No unattended execution.</strong></p>
+<p align="center"><strong>One conversation interface. Durable execution records. Owner-controlled authorization.</strong></p>
 
-## What Toothless does
+Toothless is a self-hosted assistant for project conversations, saved context, and computer-assisted work. The private website is the primary interface: Memory Explorer connects project context and artifacts, Console holds conversations and task activity, and System Status reports the health of the services and worker. OpenCode runs in the Ubuntu guest rather than as a general shell on the Mac host.
 
-Toothless lets its owner create and manage tasks from a private Telegram chat. A task stays queued until the owner explicitly approves it with `/run`. The trusted Mac controller dispatches approved work to OpenCode inside the isolated Ubuntu worker, stores results on the Mac, and returns them to Telegram.
+The Mac mini hosts the authenticated web application and trusted core runtime. A protected worker supervisor manages the Ubuntu VM through the repository's Tart and Softnet startup path. Supabase stores owner-scoped web accounts, conversations, messages, and run projections; host-owned records remain authoritative for dispatch identity, grants, and worker reconciliation.
 
-AI task execution stays in Ubuntu rather than on the Mac host. Depending on the approved task profile, OpenCode can use bounded tools in its guest workspace or a separate browser-only profile. The controller owns Telegram authorization, task approvals, host-side records, and worker lifecycle controls; it never turns Telegram text into a Mac shell command.
+## Product areas
+
+### Memory Explorer
+
+Search saved project context and inspect how projects, tasks, memories, and files connect. Select a graph node to review its source, related records, and memory history. The explorer is for discovery and provenance; it does not start tasks or dispatch worker activity.
+
+<p align="center"><img src="images/readme/memory-explorer.png" alt="Memory Explorer showing record search, a connected-record graph, and selected memory provenance" width="960"></p>
+
+### Console
+
+Use the private Console for persistent conversations with stable URLs, saved messages, task progress, and results. New conversations are created when the first message is sent. Depending on the current owner-selected execution policy, a request may require an exact one-run approval or enter the durable VM-autonomous queue. Approval cards show the applicable capabilities and limits before a one-shot run is authorized.
+
+<p align="center"><img src="images/readme/console.png" alt="Toothless Console showing a conversation, task result, sidebar, and message composer" width="960"></p>
+
+### System Status
+
+Review the read-only operations dashboard for application health, worker readiness, resource measurements, queue state, and recent task history. Opening the dashboard does not start the VM or dispatch work. Displayed measurements are reported only when captured; missing telemetry is not inferred from a successful task.
+
+<p align="center"><img src="images/readme/system-status.png" alt="System Status dashboard with health, host, Ubuntu VM, policy, resource, and task cards" width="960"></p>
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Owner["Owner<br/>private Telegram chat"]
-    Controller["Mac controller<br/>owner checks · task approvals<br/>Telegram dedupe · SQLite records"]
-    SSH["Pinned-key SSH<br/>no agent forwarding"]
-    Worker["Ubuntu 24.04 ARM64 worker<br/>Tart + Softnet"]
-    Runner["Fixed Toothless runner<br/>bounded per-task profile and output"]
-    OpenCode["OpenCode CLI 2.3.0<br/>opencode-go/glm-5.3<br/>workspace tools or browser-only MCP"]
-    Records[("Host-owned task<br/>and execution databases")]
-    DNS["Host DNS relay<br/>TCP/UDP 55353 only"]
-    Internet["Public network<br/>model and HTTPS access"]
-
-    Owner -->|"Outbound long polling"| Controller
-    Controller <--> Records
-    Controller -->|"approved task + execution ID"| SSH
-    SSH --> Worker
-    Worker --> Runner --> OpenCode
-    OpenCode --> Runner --> SSH
-    SSH -->|"bounded answer or error"| Controller
-    Worker -->|"DNS queries"| DNS
-    Worker -->|"public egress"| Internet
+    Owner["Owner's browser"] -->|"Tailnet HTTPS"| Serve["Tailscale Serve<br/>private routes"]
+    Serve --> Web["Mac web service<br/>login · UI · authenticated APIs"]
+    Web --> DB[("Supabase PostgreSQL<br/>owner-scoped web data · RLS")]
+    Web -->|"fixed local wake only"| Core["Mac core runtime<br/>durable dispatcher · grants · reconciliation"]
+    Core --> HostState[("Host-owned execution ledger<br/>and runtime state")]
+    Core -->|"pinned-host-key SSH<br/>fixed worker protocol"| Worker["Protected Ubuntu VM<br/>Tart + Softnet"]
+    Supervisor["Protected worker supervisor<br/>sole VM lifecycle owner"] -->|"ops/worker/start.sh"| Worker
+    Worker --> OpenCode["OpenCode CLI<br/>task-specific profile"]
+    Worker -->|"validated DNS relay"| DNS["Mac DNS relay"]
+    Worker -->|"public egress is available"| Internet["Model provider and public services"]
 ```
 
-OpenCode runs as the non-sudo `toothless-agent` account. The workspace profile allows bounded file and shell tools inside the guest workspace. Browser-classified tasks use a separate no-shell/no-filesystem profile with reviewed Playwright browser tools; a host-enforced guest network policy blocks private and metadata destinations for the browser process tree.
+The web and core services are separate user-scoped macOS services. The web service owns the private site and authenticated API; it cannot issue arbitrary commands to the core. The core validates durable run state and exact authorization before dispatching through the existing pinned-key worker interface. The protected-worker supervisor is the only service that starts or recovers the VM, and it uses `ops/worker/start.sh` so the established Softnet and DNS protections are applied and checked.
 
-The controller runs on the Mac and accepts messages only from the configured numeric owner ID in a private Telegram chat. It uses outbound Telegram polling; it does not expose a public webhook or inbound service. The host stores task state and execution history in separate owner-private SQLite databases.
+The VM-native OpenCode profile is designed for useful project work, but it is not a hard external-effects sandbox: it has rootless shell and child-process access, public outbound network access, and access to guest-local OpenCode authentication. Treat requests as potentially capable of external side effects. Do not assume that a natural-language instruction alone technically prevents publishing, remote writes, or credential use. The separate mediated-tool broker is not the active execution path and remains disabled/unattested.
 
-Tart runs Ubuntu through Softnet. The protected launcher applies and verifies a directional block on new guest connections to the Mac, with DNS restricted to the validated host relay. Public IPv4 access remains available for OpenCode inference and HTTPS. SSH is initiated from the Mac using a pinned guest host key and a dedicated Ed25519 identity.
+## Current capabilities
 
-## Implemented features
+- Administrator login, owner-scoped Supabase persistence, stable conversation URLs, conversation rename/delete, and paginated history.
+- OpenCode-generated titles for new conversations, using a dedicated no-tools title profile.
+- Durable task admission, exact one-run approval, persisted execution events, authenticated event streaming, and result/artifact display.
+- An owner-enabled VM-autonomous queue policy, with one global execution slot and activity-aware runtime monitoring; long-run execution, queue continuation, cancellation, recovery, and revocation acceptance are still in progress.
+- Read-only operational status and a provenance-oriented memory graph; neither page is an execution control surface.
 
-| Phase | Capability | Status |
-|---|---|---|
-| 00 | OpenCode CLI adapter, explicit model selection, structured results, timeouts, output limits, and deny-all tools | Verified with real inference |
-| 01 | Tart/Softnet Ubuntu worker, protected startup, host isolation, DNS relay, reset, and emergency stop | Verified for the current deployment profile |
-| 02 | Typed worker operations, pinned-key SSH, execution IDs, bounded process handling, and host-owned recovery records | Verified with deterministic and live-worker checks |
-| 03 | Owner-only Telegram polling, worker/task status, task history, and cancellation controls | Live owner workflow verified; a second-account rejection test was not available |
-| 04 | Durable queued tasks, task details, instructions, pause/resume, and restart persistence | Live owner workflow verified |
-| 05.1 | Explicit `/run` approval, real OpenCode execution in Ubuntu, result delivery, restart recovery, duplicate-run protection, and bounded cancellation | Verified with the selected model and live Telegram bot |
-| 05.2 | Rootless guest workspace file and shell tools after `/run` | Verified for bounded workspace operations; apt/dpkg and guest root remain unavailable to the model |
-| 05.3 | Guest-only Playwright browser with a browser-specific OpenCode profile | Verified for current deployment profile with live Example Domain and official Python research tasks, restart recovery, duplicate-run protection, and worker cancellation. Cancellation was confirmed before the first browser tool call; in-flight Chromium navigation cancellation remains unverified. |
-| 05.4 | Owner-approved Telegram file input and generated-file delivery | Implemented and locally checked. A real CSV produced a verified PNG and summary CSV that were delivered to Telegram, but OpenCode timed out before returning a final response; Phase 05.4 remains unverified. |
+## Authorization and current status
 
-See [the feature map](docs/features.md), [current status](docs/status.md), and [phase reports](reports/) for evidence and remaining work.
+The Console supports owner-authenticated conversations and exact one-run approvals. The owner has also enabled the `vm-autonomous-v1` standing policy for automatic queue admission; worker availability and execution authorization are separate controls. Phase 09.1.10 is still in acceptance: a long-running activity-aware profile is deployed, but owner-operated validation of a run over the old 120-second limit, sequential queue continuation, cancellation and child-process termination, failure recovery, and policy revocation remains outstanding. Do not treat those capabilities as fully accepted until the [current status](docs/status.md) and [Phase 09.1.10 report](reports/phase-09-1-10-restricted-autonomy.md) say so.
 
-## Telegram commands
+Telegram polling is inactive in the web-first deployment. Historical Telegram records are retained, but this README does not describe Telegram as the current task interface. The private web application uses administrator login and Supabase-backed sessions; the database DSN remains host-only and is not sent to the browser or VM.
 
-Configure the bot and owner ID outside this repository as described in [Telegram setup](docs/telegram-setup.md). Start one controller process for the bot:
+## Security and operational boundaries
 
-```bash
-uv run --no-sync python -m nanobot.personal_agent.telegram_controller
-```
+- Keep the Mac web, core, and worker-supervisor services under their managed LaunchAgents; do not start unmanaged copies.
+- Start or recover the Ubuntu VM only through `ops/worker/start.sh`. Direct Tart invocation bypasses the protected network setup.
+- SSH uses a pinned guest host key and a dedicated identity. The Mac home directory, SSH agent, database DSN, and host credentials are not mounted into Ubuntu.
+- Supabase access is mediated by the Mac host with strict TLS verification, a restricted runtime role, owner-scoped sessions, and row-level security. Supabase is not an execution authorization source.
+- One-shot web grants authorize one exact run. The standing VM-autonomous policy is a separate owner-controlled setting; it does not make the guest's shell/network capabilities narrower.
+- VM-autonomous runs use the configured total-runtime and step ceilings, with meaningful-activity and stall monitoring. These controls bound duration; they do not prevent every external side effect.
+- Public network egress and guest-local provider credentials remain within the VM trust boundary. DNS can carry data. Do not submit secrets or sensitive material unless its processing by the selected model and guest is acceptable.
+- The System Status page is read-only. Historical task records and reports can include incomplete or uncertain outcomes; a process exit or UI label alone is not proof that requested work succeeded.
 
-Common commands:
-
-| Command | Action |
-|---|---|
-| `/ping` | Check that the controller is polling |
-| `/worker` | Read the current worker state without starting or changing the VM |
-| `/status` | Show controller, worker, and enabled capability status |
-| `/new <request>` | Add a task to the queue; it does not start work |
-| Natural-language text | Create a queued task; it does not start work |
-| `/tasks` | List recent tasks |
-| `/task <task_id>` | Show task state, execution ID, errors, and saved result |
-| `/run <task_id>` | Explicitly approve and start one queued task |
-| `/cancel <task_id>` | Request cancellation of that task's guest execution |
-| `/pause <task_id>` / `/resume <task_id>` | Change an eligible queued task's state |
-| `/update <task_id> <instructions>` | Add instructions before execution |
-| `/help` | List available commands |
-
-A task remains queued until the owner sends `/run`. Toothless does not automatically run previously queued tasks or start a stopped VM in response to status, task-list, or cancellation requests.
-
-Owners can also send supported files (PDF, TXT, CSV, JSON, PNG, JPG, or small ZIP) with task instructions in the caption. After `/run`, the workspace profile can read attachments from its task-specific Ubuntu workspace and return bounded generated files from that task's export directory. Browser-only tasks cannot use uploaded attachments. See [file handling and security](docs/file-security.md) for limits, retention, and the approved model-processing path.
-
-## Run the current worker
-
-The VM and Softnet configuration are specific to the reviewed Apple silicon Mac, dedicated external SSD, installed Tart/Softnet versions, and operator-managed SSH key. Read [the worker operator guide](docs/worker-vm.md) before provisioning another host. Do not launch Tart directly for a protected run.
-
-On the configured host, use the protected launcher:
-
-```bash
-ops/worker/start.sh
-```
-
-After a worker reset, reinstall the fixed guest execution helper and OpenCode runtime while the worker is running under that launcher:
-
-```bash
-ops/worker/install-execution-agent.sh
-ops/worker/install-opencode.sh
-```
-
-If OpenCode guest authentication is not configured, use the interactive helper from a local Terminal:
-
-```bash
-ops/worker/opencode-auth-login.sh
-```
-
-The credential is entered and stored inside the Ubuntu guest. Do not copy the Mac's OpenCode auth directory, put credentials in the repository, or send them in Telegram or chat. Guest root can access guest-local provider credentials.
-
-## Security boundaries and known limits
-
-- The worker starts through `ops/worker/start.sh`; direct Tart launches bypass the repository's Softnet policy setup and are unprotected.
-- OpenCode uses the fixed model `opencode-go/glm-5.3`. The task runner rejects other models and has no automatic provider or paid-model fallback.
-- OpenCode receives tools only through an owner-approved `/run` in Ubuntu. Workspace tools run as the non-sudo guest account and are scoped to its workspace; browser tasks use a browser-only tool profile. Plugins, subagents, guest root, apt/dpkg, and host-side model tools remain disabled.
-- Telegram file downloads, host staging, guest staging, and generated-file delivery are bounded and task-scoped. Uploaded contents read by OpenCode may be sent to the selected model through the approved inference path. Generated files are sent only from the fixed guest export directory; uncertain Telegram delivery is not retried automatically.
-- Runtime limits remain enabled for every task profile. The controller sends status-only updates once per minute while the worker reports a task running; these updates are not a guarantee of model activity or completion. Phase 05.4's real CSV task produced and delivered artifacts but timed out before OpenCode returned its final response, so that phase is not verified.
-- SSH host-key verification is strict. The Mac's SSH agent, home directory, Docker socket, clipboard, and host filesystem are not mounted or forwarded to Ubuntu.
-- Phase 01 isolation applies to the tested current deployment profile; future network changes and IPv6-enabled routes need separate verification.
-- DNS is routed through a validated relay and rate-limited, but DNS names can carry data. Public encrypted DNS services and other public IPv4 destinations remain reachable.
-- Guest-local provider credentials are accessible to guest root. OpenCode Go billing entitlements were not audited.
-- Unattended scheduling, unrestricted model tools, account logins, publishing, purchases, and general autonomous command execution are not enabled. The browser profile limits requests to public HTTP(S) GET/HEAD navigation and bounded downloads; GET requests can still have server-side effects. It does not provide general egress isolation, and public egress/DNS exfiltration remain possible.
-- Browser cancellation reached the worker and removed its scopes and processes, but that run was cancelled before the first browser tool call. Cancellation during active Chromium navigation remains unverified.
-
-## Development checks
+## Development
 
 Install the locked development dependencies:
 
@@ -135,7 +83,7 @@ Install the locked development dependencies:
 uv sync --locked --extra dev
 ```
 
-Run the Toothless controller, worker, and security tests:
+Run the personal-agent, worker, and security tests:
 
 ```bash
 uv run --no-sync pytest tests/personal_agent
@@ -150,16 +98,17 @@ uv run --no-sync python -m scripts.check_import_boundaries
 ops/worker/test-static.sh
 ```
 
-Deterministic tests do not replace live verification of Telegram, the provider, SSH identity, or the VM network boundary. Live test prerequisites and results are recorded in the relevant [phase reports](reports/).
+Deterministic tests do not replace live verification of the Mac services, Supabase, SSH identity, model provider, or protected VM boundary. Current evidence and open acceptance items are recorded in [status](docs/status.md) and the [phase reports](reports/).
 
-## Project documentation
+## Documentation
 
 - [Architecture](docs/architecture.md)
-- [Feature map and future phases](docs/features.md)
-- [Current verification and deployment status](docs/status.md)
-- [Telegram setup and operations](docs/telegram-setup.md)
-- [Worker VM operator guide](docs/worker-vm.md)
-- [Authoritative implementation plan](INSTRUCTIONS.md)
+- [Feature map](docs/features.md)
+- [Current status](docs/status.md)
+- [Web console setup](docs/web-console-setup.md)
+- [Worker VM operations](docs/worker-vm.md)
+- [File handling and security](docs/file-security.md)
+- [Implementation plan](INSTRUCTIONS.md)
 - [Phase reports](reports/)
 
 ## Nanobot credit

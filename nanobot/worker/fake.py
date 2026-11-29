@@ -37,11 +37,13 @@ class FakeWorkerBackend:
         files: dict[str, bytes] | None = None,
         available: bool = True,
         desktop_screenshot: bytes | None = None,
+        guest_telemetry: dict[str, object] | None = None,
     ) -> None:
         self.command_plans = dict(command_plans or {})
         self.files = dict(files or {})
         self.available = available
         self.desktop_screenshot = desktop_screenshot
+        self._guest_telemetry = guest_telemetry
         self.submitted_requests: list[ExecuteRequest] = []
         self.executions: dict[str, ExecutionSnapshot] = {}
         self._clock_ticks = 0
@@ -159,6 +161,12 @@ class FakeWorkerBackend:
     async def desktop_available(self) -> bool:
         self._require_available()
         return self.desktop_screenshot is not None
+
+    async def guest_telemetry(self) -> object:
+        self._require_available()
+        if self._guest_telemetry is None:
+            raise WorkerUnavailableError("Guest telemetry is unavailable")
+        return dict(self._guest_telemetry)
 
     async def desktop_control(self, operation: str) -> bool:
         self._require_available()

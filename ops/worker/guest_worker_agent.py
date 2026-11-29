@@ -11,6 +11,7 @@ import os
 import pwd
 import re
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -30,7 +31,7 @@ MAX_COMMAND_BYTES = 32 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_FILE_BYTES = 1024 * 1024
 MAX_DESKTOP_SCREENSHOT_BYTES = 4 * 1024 * 1024
-MAX_TIMEOUT_SECONDS = 3600.0
+MAX_TIMEOUT_SECONDS = 7200.0
 EXECUTION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _cancel_requested = False
 
@@ -335,6 +336,61 @@ def _stat_file(path_value: object) -> dict[str, Any]:
     return _stat_path(path)
 
 
+def _cpu_counters() -> tuple[int, int]:
+    fields = Path("/proc/stat").read_text(encoding="ascii").splitlines()[0].split()
+    if not fields or fields[0] != "cpu" or len(fields) < 5:
+        raise AgentError("worker_unavailable", "Guest CPU counters are unavailable")
+    counters = [int(value) for value in fields[1:]]
+    total = sum(counters)
+    idle = counters[3] + (counters[4] if len(counters) > 4 else 0)
+    return total, idle
+
+
+def _guest_telemetry() -> dict[str, Any]:
+    """Return fixed read-only Linux metrics; no request fields select commands or paths."""
+    first_total, first_idle = _cpu_counters()
+    time.sleep(0.25)
+    second_total, second_idle = _cpu_counters()
+    total_delta = max(0, second_total - first_total)
+    idle_delta = max(0, second_idle - first_idle)
+    cpu_percent = 0.0 if total_delta == 0 else round(100 * (total_delta - min(idle_delta, total_delta)) / total_delta, 1)
+
+    memory: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+        key, separator, raw = line.partition(":")
+        if not separator:
+            continue
+        parts = raw.split()
+        if parts and parts[0].isdecimal():
+            memory[key] = int(parts[0]) * (1024 if len(parts) > 1 and parts[1] == "kB" else 1)
+    mem_total = memory.get("MemTotal", 0)
+    mem_available = min(mem_total, memory.get("MemAvailable", memory.get("MemFree", 0)))
+    swap_total = memory.get("SwapTotal", 0)
+    swap_free = min(swap_total, memory.get("SwapFree", 0))
+    disk = shutil.disk_usage("/")
+    load = tuple(float(item) for item in Path("/proc/loadavg").read_text(encoding="ascii").split()[:3])
+    uptime_seconds = float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
+    process_count = sum(1 for entry in Path("/proc").iterdir() if entry.name.isdecimal())
+    network_rx = network_tx = 0
+    for line in Path("/proc/net/dev").read_text(encoding="ascii").splitlines()[2:]:
+        _interface, separator, counters = line.partition(":")
+        if not separator:
+            continue
+        fields = counters.split()
+        if len(fields) >= 9:
+            network_rx += int(fields[0])
+            network_tx += int(fields[8])
+    return {
+        "allocated_vcpus": max(1, os.cpu_count() or 1), "cpu_utilization_percent": cpu_percent,
+        "load_average": list(load), "memory_total_bytes": mem_total,
+        "memory_available_bytes": mem_available, "memory_used_bytes": max(0, mem_total - mem_available),
+        "swap_total_bytes": swap_total, "swap_used_bytes": max(0, swap_total - swap_free),
+        "disk_total_bytes": disk.total, "disk_used_bytes": disk.used, "disk_free_bytes": disk.free,
+        "uptime_seconds": uptime_seconds, "process_count": process_count,
+        "network_rx_bytes": network_rx, "network_tx_bytes": network_tx,
+    }
+
+
 def _dispatch(request: object) -> dict[str, Any]:
     if not isinstance(request, dict):
         raise AgentError("invalid_request", "Request must be a JSON object")
@@ -354,6 +410,10 @@ def _dispatch(request: object) -> dict[str, Any]:
         result = _list_files(data.get("path"))
     elif operation == "stat_file":
         result = _stat_file(data.get("path"))
+    elif operation == "guest_telemetry":
+        if set(data) != {"operation"}:
+            raise AgentError("invalid_request", "Guest telemetry does not accept additional fields")
+        result = {"telemetry": _guest_telemetry()}
     else:
         raise AgentError("invalid_request", "Unsupported worker operation")
     return {"ok": True, "result": result}
@@ -483,6 +543,7 @@ def _capture_child(request: dict[str, Any], child: subprocess.Popen[bytes]) -> N
     status = "succeeded"
     deadline = time.monotonic() + float(request["timeout_seconds"])
     stopped_at: float | None = None
+    last_state_flush = time.monotonic()
     while selector.get_map():
         if _cancel_requested and status == "succeeded":
             _stop_child_group(child)
@@ -518,6 +579,18 @@ def _capture_child(request: dict[str, Any], child: subprocess.Popen[bytes]) -> N
                     stdout_truncated = True
                 else:
                     stderr_truncated = True
+        now = time.monotonic()
+        if now - last_state_flush >= 0.2 and (stdout_data or stderr_data):
+            state_path = STATE_ROOT / str(request["execution_id"]) / "state.json"
+            state = _read_json(state_path)
+            state.update({
+                "stdout_base64": base64.b64encode(stdout_data).decode("ascii"),
+                "stderr_base64": base64.b64encode(stderr_data).decode("ascii"),
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+            })
+            _write_json(state_path, state)
+            last_state_flush = now
         if child.poll() is not None and not selector.get_map():
             break
     selector.close()
